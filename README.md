@@ -21,6 +21,8 @@ j/k move  h/l up/down  Enter open  / search  . hidden  O bookmark  o bo… proje
 
 - **三列浏览 + 预览**：文本预览带行号（最多 500 行 / 256 KiB），目录预览显示下一层。
 - **纯键盘**：`j k h l` 浏览，`g G`、`PgUp/PgDn`、`Ctrl-d/u` 快速移动。
+- **`?` 按键说明**：浏览时按 `?` 弹出分组好的全部快捷键与说明，`j`/`k`、`PgUp/PgDn`、`g`/`G` 滚动，
+  `?` / `Esc` / `q` 关闭（`q` 只关弹窗，不会退出 jk）。
 - **`:` 路径跳转**：输入路径直接跳过去，`Tab` 补全、候选循环、`~` 展开。
 - **`/` 子串搜索**：边输入边跳转、忽略大小写，总是从列表第一项开始找；`Enter` 保留结果，`Esc` 回到原位，
   无匹配时 `no match` 就显示在输入文字后面。
@@ -126,6 +128,7 @@ jk --help               # 全部参数
 | `f` | 用 fzf 模糊搜索当前目录及所有子目录（`fuzzy_search = true` 时才可用） |
 | `O` | 把当前目录存成标签，写入配置文件 |
 | `o` | 列出标签并跳转；列表首行是当前目录，再按一次 `o` 退出到该目录 |
+| `?` | 弹出按键说明：`j`/`k`、`PageUp`/`PageDown`、`g`/`G` 滚动，`?` / `Esc` / `q` 关闭 |
 | `v` | 进入选择模式：`j`/`k` 扩展选择，再按 `v` 切换单行模式，`V` 回到范围模式，`d` 删除 / `c` 复制（再按一次确认），其它键退出 |
 | `p` | 粘贴：`pd` 粘贴删除的、`pc` 粘贴复制的；重名自动加 `.1`、`.2` |
 | `Enter` | 目录 / 非文本文件：输出路径并退出；文本文件或 `[openers]` 命中项：替换成目标程序（`return_after_edit = true` 时改为等它退出后回到 jk） |
@@ -350,6 +353,8 @@ f=$(jk); echo "$f"        # 选非文本文件：拿到路径
 - **宽度处理**：全程按 Unicode 显示宽度计算，控制字符替换为空格，Tab 展开为 4 格。
 - **打开优先级**：`[openers]` 命中 → 配置里的 `editor` → `$VISUAL` / `$EDITOR` → 什么也不做（直接交路径）。
   默认用 `exec` 替换进程（`return_after_edit = true` 时改为子进程等待），程序启动不了时才退化为「打印错误 + 交出路径」。
+  程序的工作目录是**文件所在目录**（jk 自己从不 chdir，只是把 `cwd` 当状态），所以 nvim 里的 `pwd`、`:e` 相对路径、
+  `:cd` 都按你正在浏览的目录算。
 - **`return_after_edit`**：打开后编辑器/opener（回车和 `f` 选中文件走的都是同一条路）改为**子进程**运行，jk 让出终端（退出备用屏幕、关 raw mode），
   程序退出后重新接管并整屏重绘，再重新读取当前目录（光标原位、预览刷新）；子进程的 stdin/stdout/stderr
   都指向 `/dev/tty`，所以 `cd "$(jk)"` 这种 stdout 是管道的情况下编辑器也能正常工作。
@@ -391,6 +396,7 @@ src/config.rs   ~/.config/jk.toml 的读写、校验、列宽/浮层高度检查
 src/app.rs      浏览状态与按键分发（纯逻辑，不依赖终端）、选择模式与两个缓冲区
 src/fs.rs       目录读取、排序、文本判定、预览读取、f 用的递归遍历
 src/ui.rs       三列 + 状态栏 + 标签选择框 + 选择高亮 + f 浮层渲染（直接写 buffer）
+src/help.rs     ? 弹出层的按键表：分组数据，按弹窗宽度换行
 src/fzf.rs      把 fzf 放进一条独立 pty，解析它的屏幕、按匹配数裁剪并画进 jk 的帧
 src/ops.rs      删除/复制/粘贴：trash 目录、递归复制、重名处理
 scripts/smoke.py     伪终端端到端测试（含一个 ANSI 屏幕回放器）
@@ -402,9 +408,9 @@ install.sh           免 Rust 安装脚本（优先用 dist/jk）
 `src/fzf.rs` 只用 std（几处 `extern "C"` 调 `posix_openpt/setsid/ioctl` 开 pty），没有新增 crate。
 
 ```sh
-cargo test                  # 172 个单元测试
+cargo test                  # 182 个单元测试
 cargo clippy --all-targets  # 无警告
-python3 scripts/smoke.py    # 256 项端到端检查，真开一个 pty 敲键盘
+python3 scripts/smoke.py    # 268 项端到端检查，真开一个 pty 敲键盘
 ```
 
 `scripts/smoke.py` 用临时 `HOME` 和临时目录运行，不会碰真实的配置、`/usr/local/bin` 或 shell 配置。

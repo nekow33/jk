@@ -1834,6 +1834,111 @@ def main():
         finally:
             session.close()
 
+        print("\n# key help overlay")
+        session = Session(binary, cwd=fixture)
+        try:
+            session.send(["?"], wait=0.6)
+            screen = session.screen().text()
+            check("? opens the key list", "keys" in screen and "MOVE" in screen, screen[-400:])
+            check(
+                "the list explains the selection keys",
+                "single-row mode" in screen,
+                screen[-400:],
+            )
+            session.send(["G"], wait=0.5)
+            screen = session.screen().text()
+            check(
+                "G scrolls to the last group",
+                "press the same key twice" in screen,
+                screen[-400:],
+            )
+            session.send(["\x1b"], wait=0.5)
+            screen = session.screen().text()
+            check(
+                "Esc closes the list",
+                "press the same key twice" not in screen,
+                screen[-300:],
+            )
+            check("jk is still running", session.stays_alive())
+
+            session.send(["?"], wait=0.6)
+            session.send(["q"], wait=0.5)
+            screen = session.screen().text()
+            check(
+                "q closes the list instead of arming the quit",
+                session.stays_alive() and "press q again" not in screen,
+                screen[-300:],
+            )
+            session.send([*QUIT])
+            check("quits after the key list", session.exits())
+        finally:
+            session.close()
+
+        # The editor starts in the directory the file belongs to, not in the
+        # directory jk itself was launched from (jk never changes its own cwd).
+        nested_home = os.path.join(tmp, "backnestedhome")
+        os.makedirs(nested_home)
+        write_config(nested_home, "return_after_edit = true\n")
+        nested_fixture = os.path.join(tmp, "backnestedfix")
+        os.makedirs(os.path.join(nested_fixture, "sub"))
+        with open(os.path.join(nested_fixture, "sub", "deep.txt"), "w") as handle:
+            handle.write("deep\n")
+        cwd_editor = os.path.join(tmp, "cwd-editor.sh")
+        cwd_marker = os.path.join(tmp, "cwd-editor-pwd")
+        with open(cwd_editor, "w") as handle:
+            handle.write("#!/bin/sh\npwd -P > %s\nexit 0\n" % cwd_marker)
+        os.chmod(cwd_editor, 0o755)
+        session = Session(
+            binary,
+            cwd=nested_fixture,
+            env={"HOME": nested_home, "EDITOR": cwd_editor},
+        )
+        try:
+            session.send(["l"], wait=0.8)  # enter sub/
+            session.send(["\r"], wait=1.2)  # deep.txt
+            check("the editor ran on the nested file", os.path.isfile(cwd_marker))
+            with open(cwd_marker) as handle:
+                editor_cwd = handle.read().strip()
+            check(
+                "the editor starts in the file's directory",
+                os.path.realpath(editor_cwd)
+                == os.path.realpath(os.path.join(nested_fixture, "sub")),
+                editor_cwd,
+            )
+            session.send([*QUIT])
+            check("quits after the nested edit", session.exits())
+        finally:
+            session.close()
+
+        # The same holds when jk hands its process over to the editor.
+        exec_home = os.path.join(tmp, "backexechome")
+        os.makedirs(exec_home)
+        write_config(exec_home, "")
+        exec_editor = os.path.join(tmp, "exec-editor.sh")
+        exec_marker = os.path.join(tmp, "exec-editor-pwd")
+        with open(exec_editor, "w") as handle:
+            handle.write("#!/bin/sh\npwd -P > %s\nexit 0\n" % exec_marker)
+        os.chmod(exec_editor, 0o755)
+        session = Session(
+            binary,
+            cwd=nested_fixture,
+            env={"HOME": exec_home, "EDITOR": exec_editor},
+        )
+        try:
+            session.send(["l"], wait=0.8)  # enter sub/
+            session.send(["\r"], wait=1.2)  # deep.txt: exec replaces jk
+            check("the editor replaced jk", session.exits())
+            with open(exec_marker) as handle:
+                exec_cwd = handle.read().strip()
+            check(
+                "and it starts in the file's directory too",
+                os.path.realpath(exec_cwd)
+                == os.path.realpath(os.path.join(nested_fixture, "sub")),
+                exec_cwd,
+            )
+        finally:
+            session.close()
+
         print("\n# start-up arguments")
         result = subprocess.run([binary, "--help"], capture_output=True, text=True)
         check("--help prints usage", result.returncode == 0 and "USAGE" in result.stdout)

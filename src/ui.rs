@@ -7,9 +7,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Operation, Prompt, Search, SelectStyle, Selection};
+use crate::app::{App, Help, Operation, Prompt, Search, SelectStyle, Selection};
 use crate::fs::{self, Entry, Preview};
 use crate::fzf::View;
+use crate::help::{self, Line as HelpLine};
 
 /// Width of the line-number gutter used for text previews.
 const GUTTER: usize = 5;
@@ -68,6 +69,7 @@ pub fn draw_with(
     if app.picker.is_some() {
         draw_picker(buf, main, app);
     }
+    draw_help(buf, main, app);
     fzf.and_then(|view| draw_fzf(buf, area, view))
 }
 
@@ -385,6 +387,96 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App) {
             }
         },
     );
+}
+
+/// The `?` overlay: every key binding, grouped, with a scroll position.
+fn draw_help(buf: &mut Buffer, area: Rect, app: &mut App) {
+    let Some(help) = app.help else {
+        return;
+    };
+    if area.width < 16 || area.height < 4 {
+        return;
+    }
+
+    let width = area.width.min(76);
+    let inner_width = width.saturating_sub(2) as usize;
+    let lines = help::lines(inner_width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let visible = height.saturating_sub(2) as usize;
+    let last = lines.len().saturating_sub(visible);
+    let offset = help.offset.min(last);
+    // Record what fits, so the key handler clamps the scroll offset correctly.
+    app.help = Some(Help {
+        offset,
+        rows: visible,
+        total: lines.len(),
+    });
+
+    let x = area.x + (area.width - width) / 2;
+    let y = area.y + (area.height - height) / 2;
+    let rect = Rect::new(x, y, width, height);
+
+    let title_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let title = if last == 0 {
+        Line::from(Span::styled(" keys ", title_style))
+    } else {
+        Line::from(vec![
+            Span::styled(" keys ", title_style),
+            Span::styled(
+                format!(
+                    "{}-{} / {} ",
+                    offset + 1,
+                    (offset + visible).min(lines.len()),
+                    lines.len()
+                ),
+                Style::new().fg(Color::DarkGray),
+            ),
+        ])
+    };
+
+    Clear.render(rect, buf);
+    let block = Block::bordered()
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(title)
+        .title_bottom(Line::from(Span::styled(
+            " j/k scroll · ? / Esc close ",
+            Style::new().fg(Color::DarkGray),
+        )));
+    let inner = block.inner(rect);
+    block.render(rect, buf);
+    let row_width = inner.width as usize;
+    render_rows(
+        buf,
+        inner,
+        offset,
+        lines.len(),
+        None,
+        |_| false,
+        |index| help_row(&lines[index], row_width),
+    );
+}
+
+/// One line of the `?` overlay, styled by kind.
+fn help_row(line: &HelpLine, width: usize) -> Row {
+    let text_style = Style::new().fg(Color::Gray);
+    match line {
+        HelpLine::Heading(title) => Row::text(
+            truncate(&format!(" {title} "), width),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        HelpLine::Binding { keys, text } => Row::parts(vec![
+            (
+                format!("{keys:<width$}", width = help::KEY_WIDTH),
+                Style::new().fg(Color::Yellow),
+            ),
+            (text.clone(), text_style),
+        ]),
+        HelpLine::More(text) => Row::parts(vec![
+            (" ".repeat(help::KEY_WIDTH), Style::new()),
+            (text.clone(), text_style),
+        ]),
+        HelpLine::Blank => Row::text(String::new(), Style::new()),
+    }
 }
 
 /// The `:` path prompt, drawn in place of the key hints.

@@ -7,6 +7,7 @@ mod config;
 mod cwd_file;
 mod fs;
 mod fzf;
+mod help;
 mod install;
 mod ops;
 mod program;

@@ -38,6 +38,21 @@ pub enum Exit {
     Fzf,
 }
 
+/// The key list overlay opened with `?`.
+///
+/// Only the scroll position lives here: the lines are laid out by the renderer
+/// for the current popup width, which then records how many of them fit and how
+/// many there are in total.
+#[derive(Debug, Clone, Copy)]
+pub struct Help {
+    /// First line shown.
+    pub offset: usize,
+    /// Lines the popup can show at once (kept in sync by the renderer).
+    pub rows: usize,
+    /// Lines in total (kept in sync by the renderer).
+    pub total: usize,
+}
+
 /// The bookmark list overlay.
 ///
 /// Row 0 is always the current directory; the bookmarks follow it, so
@@ -245,6 +260,8 @@ pub struct App {
     pub search: Option<Search>,
     /// Multi-entry selection opened with `v`, if any.
     pub selection: Option<Selection>,
+    /// Key list opened with `?`, if any.
+    pub help: Option<Help>,
     /// Entries deleted in this session, parked in the trash for `pd`.
     delete_buffer: Vec<PathBuf>,
     /// Paths remembered by `c`, waiting for `pc`.
@@ -309,6 +326,7 @@ impl App {
             prompt: None,
             search: None,
             selection: None,
+            help: None,
             delete_buffer: Vec::new(),
             copy_buffer: Vec::new(),
             trash_root: None,
@@ -392,6 +410,13 @@ impl App {
             return None;
         }
 
+        // The key list is modal: while it is up, no other key reaches the browser.
+        // It sits below the text inputs on purpose, so `?` is plain text there.
+        if self.help.is_some() {
+            self.on_help_key(key);
+            return None;
+        }
+
         // While entries are selected every key belongs to the selection.
         if self.selection.is_some() {
             self.on_selection_key(key);
@@ -453,6 +478,7 @@ impl App {
             KeyCode::Char(':') => self.open_prompt(),
             KeyCode::Char('O') => self.bookmark_current(),
             KeyCode::Char('o') => self.open_picker(),
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Enter => return self.activate(),
             _ => {}
         }
@@ -751,6 +777,40 @@ impl App {
         self.copy_buffer.clear();
         self.paste_prompt = false;
         self.selection = None;
+    }
+
+    /// `?`: show the key list as an overlay.
+    fn open_help(&mut self) {
+        self.help = Some(Help {
+            offset: 0,
+            rows: 0,
+            total: 0,
+        });
+    }
+
+    /// Handles a key while the key list is up: scrolling or closing only.
+    fn on_help_key(&mut self, key: KeyEvent) {
+        let Some(help) = self.help else {
+            return;
+        };
+        let page = help.rows.max(1);
+        let last = help.total.saturating_sub(help.rows);
+        let offset = match key.code {
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.help = None;
+                return;
+            }
+            KeyCode::Char('j') => (help.offset + 1).min(last),
+            KeyCode::Char('k') => help.offset.saturating_sub(1),
+            KeyCode::PageDown => (help.offset + page).min(last),
+            KeyCode::PageUp => help.offset.saturating_sub(page),
+            KeyCode::Char('g') => 0,
+            KeyCode::Char('G') => last,
+            _ => return,
+        };
+        if let Some(help) = self.help.as_mut() {
+            help.offset = offset;
+        }
     }
 
     /// Keys handled while the bookmark list is open.
@@ -2923,6 +2983,114 @@ mod tests {
         assert!(app.delete_buffer[0].exists(), "it is still in the trash");
 
         let _ = stdfs::remove_dir_all(&trash);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn question_mark_opens_the_key_list_and_esc_closes_it() {
+        let dir = scratch_dir("help-open");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('?')));
+        assert!(app.help.is_some(), "? opens the key list");
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.help.is_none(), "Esc closes it again");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_key_list_scrolls_and_clamps_at_both_ends() {
+        let dir = scratch_dir("help-scroll");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.help = Some(Help {
+            offset: 0,
+            rows: 5,
+            total: 20,
+        });
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.help.unwrap().offset, 1);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.help.unwrap().offset, 6);
+        app.on_key(key(KeyCode::Char('G')));
+        assert_eq!(
+            app.help.unwrap().offset,
+            15,
+            "the last page ends at the end"
+        );
+        app.on_key(key(KeyCode::Char('G')));
+        assert_eq!(app.help.unwrap().offset, 15);
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.help.unwrap().offset, 14);
+        app.on_key(key(KeyCode::Char('g')));
+        assert_eq!(app.help.unwrap().offset, 0);
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(
+            app.help.unwrap().offset,
+            0,
+            "scrolling up stops at the start"
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_key_list_takes_every_key_while_it_is_open() {
+        let dir = scratch_dir("help-modal");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('?')));
+        // None of these normally mean "stay put": d selects, j and Enter act.
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.help.is_some(), "only the closing keys leave the list");
+        assert_eq!(app.cursor, 0, "the browser behind it did not move");
+
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(app.help.is_none());
+        assert!(
+            app.pending_quit.is_none(),
+            "q did not reach the quit prompt"
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn question_mark_is_plain_text_inside_the_input_prompts() {
+        let dir = scratch_dir("help-typing");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('/')));
+        app.on_key(key(KeyCode::Char('?')));
+        assert_eq!(
+            app.search.as_ref().unwrap().input,
+            "?",
+            "the search keeps it"
+        );
+        assert!(app.help.is_none(), "the key list stays closed");
+        app.on_key(key(KeyCode::Esc));
+
+        app.on_key(key(KeyCode::Char(':')));
+        app.on_key(key(KeyCode::Char('?')));
+        assert_eq!(
+            app.prompt.as_ref().unwrap().input,
+            "?",
+            "the path prompt too"
+        );
+        assert!(app.help.is_none());
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_paste_prompt_still_closes_on_question_mark() {
+        let dir = scratch_dir("help-paste");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('p')));
+        assert!(app.paste_prompt);
+        app.on_key(key(KeyCode::Char('?')));
+        assert!(!app.paste_prompt, "any other key still cancels the prompt");
+        assert!(app.help.is_none(), "and it does not open the key list");
         let _ = stdfs::remove_dir_all(&dir);
     }
 

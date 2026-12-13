@@ -61,6 +61,8 @@ KEYS:
     :                    Type a path and jump there (Tab completes, Enter jumps)
     O                    Bookmark the current directory (written to the config)
     o                    Pick a bookmark and jump to it (o again: quit here)
+    ?                    Show this key list as an overlay while browsing
+                         (j/k, PageUp/PageDown, g/G scroll; ? / Esc / q closes)
     v                    Select entries: j/k grow the selection, v again for
                          single-row mode (j/k move, v toggles the row), V returns
                          to range mode, d delete / c copy (press the same key

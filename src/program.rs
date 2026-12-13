@@ -30,6 +30,9 @@ pub(crate) enum HandOver {
 /// In [`HandOver::Wait`] mode the program runs as a child and this returns once
 /// it exits; its standard streams are pointed at the terminal, so editors still
 /// work when jk's stdout is a pipe (`cd "$(jk)"`).
+///
+/// Either way the program starts in the directory that holds `path`, so relative
+/// paths mean what the browser was showing.
 fn hand_over(
     program: &str,
     args: &[&str],
@@ -39,17 +42,36 @@ fn hand_over(
     #[cfg(unix)]
     if mode == HandOver::Replace {
         use std::os::unix::process::CommandExt;
-        let error = Command::new(program).args(args).arg(path).exec();
+        let mut command = Command::new(program);
+        command.args(args).arg(path);
+        in_file_directory(&mut command, path);
+        let error = command.exec();
         return Err(failure(program, error));
     }
 
     let mut command = Command::new(program);
     command.args(args).arg(path);
+    in_file_directory(&mut command, path);
     attach_terminal(&mut command);
     match command.status() {
         Ok(_) => Ok(()),
         Err(error) => Err(failure(program, error)),
     }
+}
+
+/// Runs the program in the directory that holds `path`.
+///
+/// jk never changes its own working directory (`App::cwd` is just state), so
+/// without this the editor would start wherever the shell was when jk was
+/// launched: `:e other-file`, `:cd`, `pwd` and anything an opener does with
+/// relative paths would all resolve against the wrong place. `PWD` is set as
+/// well, because programs that trust the variable (and the shells editors
+/// spawn) would otherwise keep the stale value.
+fn in_file_directory(command: &mut Command, path: &Path) {
+    let Some(directory) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return;
+    };
+    command.current_dir(directory).env("PWD", directory);
 }
 
 /// Turns a spawn error into the right kind of hand-over failure.
@@ -148,6 +170,7 @@ fn editor_candidates() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn candidates_prefer_environment_then_fallbacks() {
@@ -206,5 +229,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("opener not found"), "{err}");
+    }
+
+    fn scratch_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jk-program-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_editor_starts_in_the_directory_that_holds_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_path("cwd");
+        let nested = dir.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("note.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let marker = dir.join("editor-pwd");
+        let editor = dir.join("editor.sh");
+        std::fs::write(
+            &editor,
+            format!("#!/bin/sh\npwd -P > {}\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        edit(&file, Some(editor.to_str().unwrap()), HandOver::Wait).unwrap();
+        let seen = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(seen.trim()).unwrap(),
+            std::fs::canonicalize(&nested).unwrap(),
+            "the editor ran in {}",
+            seen.trim()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
