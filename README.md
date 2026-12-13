@@ -32,6 +32,8 @@ j/k move  h/l up/down  Enter open  / search  . hidden  O bookmark  o bo… proje
 - **文件管理**：`v` 进入选择模式（`j`/`k` 扩选、再按 `v` 切单行模式），`d` 删除 / `c` 复制（各按两次确认），
   `p` 再按 `d`/`c` 粘贴；重名自动变成 `name.1`、`name.2`；删除只在本次运行内可撤销，jk 退出即永久生效。
 - **按后缀打开**：`[openers]` 里配好 `pdf = "/usr/bin/zathura"`，回车交给对应程序。
+- **编辑后回到 jk**（可选）：`return_after_edit = true` 时编辑器/opener 作为子进程运行，退出后回到原来的
+  jk 界面并刷新目录；默认仍是用编辑器替换 jk。
 - **退出即可 cd**：写 cwd 文件 + shell 包装函数，首次运行自动安装；也可 `--cwd-file` 手动指定。
 - **二次确认退出**：`q` / `Esc` / `Ctrl-C` 要连按两次（3 秒内、同一个键）。
 - **配置文件** `~/.config/jk.toml`，`jk config` 一键生成并编辑；配置有问题会自动回退并在状态栏提示。
@@ -101,10 +103,12 @@ jk --help               # 全部参数
 | 文本文件 / 命中 `[openers]` | 无 | 编辑器或工具自己的退出码 |
 | `q` 退出 | 无 | 0 |
 
-（`f` 里选中编辑器打不开的文件不算退出：jk 会跳到它所在的目录，见上面 `f` 一节。）
+（`f` 里选中编辑器打不开的文件不算退出：jk 会跳到它所在的目录，见上面 `f` 一节；
+`return_after_edit = true` 时编辑文本文件也不退出，jk 会等编辑器结束再回来。）
 
-文本文件和 `[openers]` 命中项是通过 `exec` 把 jk 进程**原地替换**成目标程序的：编辑器一启动，jk 就不存在了，
+文本文件和 `[openers]` 命中项默认是通过 `exec` 把 jk 进程**原地替换**成目标程序的：编辑器一启动，jk 就不存在了，
 `ps` 里只剩 `nvim` / `zathura`，不会留后台进程，shell 的作业控制也保持正常。
+打开 `return_after_edit` 时改为子进程等待（见下面的「行为细节」）。
 
 ## 键位
 
@@ -124,7 +128,7 @@ jk --help               # 全部参数
 | `o` | 列出标签并跳转；列表首行是当前目录，再按一次 `o` 退出到该目录 |
 | `v` | 进入选择模式：`j`/`k` 扩展选择，再按 `v` 切换单行模式，`V` 回到范围模式，`d` 删除 / `c` 复制（再按一次确认），其它键退出 |
 | `p` | 粘贴：`pd` 粘贴删除的、`pc` 粘贴复制的；重名自动加 `.1`、`.2` |
-| `Enter` | 目录 / 非文本文件：输出路径并退出；文本文件或 `[openers]` 命中项：替换成目标程序 |
+| `Enter` | 目录 / 非文本文件：输出路径并退出；文本文件或 `[openers]` 命中项：替换成目标程序（`return_after_edit = true` 时改为等它退出后回到 jk） |
 | `q` / `Esc` / `Ctrl-C` | 退出，同一个键连按两次（3 秒内）才生效 |
 
 第一次按退出键只会在状态栏提示 `press q again to quit`；3 秒内再按同一个键才退出，按别的键就作废。
@@ -157,7 +161,8 @@ jk --help               # 全部参数
   不会留白；
 - fzf 的提示符是 `f: `，`Ctrl-n` / `Ctrl-p` 上下选择，`Enter` 选中，`Esc` / `Ctrl-C` 直接退出 fzf；
 - 选中**目录**：在 jk 里直接进入该目录（jk 不退出，也不向 shell 交路径）；
-- 选中**文件**：文本文件进编辑器、命中 `[openers]` 交给它；**编辑器打不开的文件（二进制等）不会退出 jk**，
+- 选中**文件**：文本文件进编辑器、命中 `[openers]` 交给它（`return_after_edit = true` 时和回车一样，程序退出后回到 jk；
+  默认是 `exec` 替换进程）；**编辑器打不开的文件（二进制等）不会退出 jk**，
   而是跳到它所在的目录、把光标放到这个文件上，方便继续操作；
 - `fuzzy_search = false`（默认）时 `f` 完全没有作用；开了配置但机器上没装 `fzf`，按 `f` 只在状态栏提示
   `fzf not found`，界面不变。
@@ -193,7 +198,7 @@ paste: d deleted (2) · c copied (5) · any other key cancels
 
 - **重名**：目标已有同名项时，新的名字是 `foo.txt.1`、`foo.txt.2`……（后缀加在完整文件名末尾），目录也一样（`dir` → `dir.1`）。
 - **删除到哪里**：先移到 `~/.cache/jk/trash-<pid>-<时间>/`，同一文件系统上是瞬时 `rename`；跨文件系统（如 `/mnt/c`）会自动退化为「复制 + 删除原项」。
-- **退出即销毁**：jk 正常退出时删掉整个 trash，删除才真正永久生效；`Enter` 打开编辑器/opener 是 `exec` 替换进程，所以**替换前也会先清空 trash**。崩溃或被 `kill -9` 时残留的 trash 会在下一次启动时（超过 24 小时后）清理掉。
+- **退出即销毁**：jk 正常退出时删掉整个 trash，删除才真正永久生效；`Enter` 打开编辑器/opener 时（`exec` 替换或 `return_after_edit` 的子进程）**交接前也会先清空 trash**。崩溃或被 `kill -9` 时残留的 trash 会在下一次启动时（超过 24 小时后）清理掉。
 - **复制**只记住源路径，`pc` 时才真正复制；目录递归复制，符号链接按链接复制（不跟随目标），FIFO/socket/设备节点不会被复制。
 - 目录不能复制到它自己的子目录里，会提示 `cannot copy ... into itself`。
 - 个别条目失败（权限不足等）不影响其它条目，状态栏会汇总 `N failed: <原因>`。
@@ -230,6 +235,9 @@ show_hidden = true
 
 # 退出时是否把选中的目录写进 cwd 文件（并在首次启动时自动安装 shell 包装）
 write_cwd_file = true
+
+# 编辑器/opener 作为子进程运行，退出后回到 jk（默认 false：编辑器替换 jk）
+return_after_edit = false
 
 # 是否允许 f 用 fzf 模糊搜索当前目录（需要系统里装了 fzf）；/ 搜索不受影响
 fuzzy_search = false
@@ -335,11 +343,17 @@ f=$(jk); echo "$f"        # 选非文本文件：拿到路径
 - **按需判定**：列目录时每个条目只做一次 `lstat`，**不预读文件内容**；「是不是文本」只在条目被预览、被回车、
   或出现在可见行时才算，结果就记在条目上。这样十万个文件的目录也不会因为逐个嗅探而卡住。
 - **只画可见行**：三列的渲染都只处理窗口内的行，空闲时不重绘：十万条的目录空闲 CPU 为 0，按键也和十个条目一样快。
+- **父目录列**：父目录列表只在当前目录本身变了（比较目录的 mtime）时重读，所以在超大目录里上下移动不会反复扫描父目录。
+- **预览复用**：预览内容放在 `Rc` 里，来回移动光标只是复用同一个预览，不复制它的行或条目。
 - **预览上限**：文本 500 行 / 256 KiB（读到够 500 行就停），目录 200 条（只对前 200 条取元数据，其余只计数）；
   标题栏显示真实总数和是否截断。最近 8 个预览会被记住，上下移动来回看不重复读盘。
 - **宽度处理**：全程按 Unicode 显示宽度计算，控制字符替换为空格，Tab 展开为 4 格。
 - **打开优先级**：`[openers]` 命中 → 配置里的 `editor` → `$VISUAL` / `$EDITOR` → 什么也不做（直接交路径）。
-  前两者用 `exec` 替换进程，程序启动不了时才退化为「打印错误 + 交出路径」。
+  默认用 `exec` 替换进程（`return_after_edit = true` 时改为子进程等待），程序启动不了时才退化为「打印错误 + 交出路径」。
+- **`return_after_edit`**：打开后编辑器/opener（回车和 `f` 选中文件走的都是同一条路）改为**子进程**运行，jk 让出终端（退出备用屏幕、关 raw mode），
+  程序退出后重新接管并整屏重绘，再重新读取当前目录（光标原位、预览刷新）；子进程的 stdin/stdout/stderr
+  都指向 `/dev/tty`，所以 `cd "$(jk)"` 这种 stdout 是管道的情况下编辑器也能正常工作。
+  没装可用的编辑器时只在状态栏报错，jk 不退出。
 - **删除与复制**：删除先移进 `~/.cache/jk/trash-…`（同文件系统 `rename`，跨文件系统复制+删除），`pd` 再移回；
   复制只记路径，`pc` 时才复制。两个缓冲区各自只保留最近一次，jk 退出（以及 `exec` 交接前）就清空。
 - **粘贴命名**：目标已存在同名项时依次尝试 `name.1`、`name.2`、…，后缀在完整文件名末尾。
@@ -366,8 +380,13 @@ shell（bash/zsh）缓存了旧的命令路径。执行 `hash -r` 清掉缓存�
 ## 开发
 
 ```
-src/main.rs     参数解析与子命令（install/uninstall/config/shell-init/shell-install/shell-clean）、
-                cwd 文件与 shell 包装、终端生命周期、进程交接、f 的总入口
+src/main.rs     main 与分发：浏览入口、路径回显、`jk config`、退出时的交接
+src/cli.rs      参数解析（子命令/选项）与 `--help` 文本
+src/install.rs  `jk install` / `jk uninstall` 与 `$PATH` 查找
+src/shell.rs    shell 包装：生成、写入 ~/.bashrc、清理，以及缓存目录的定期清扫
+src/cwd_file.rs 把退出目录写回 shell 的 cwd 文件
+src/tui.rs      终端生命周期（备用屏幕、raw mode、事件循环）、`f` 的编排与整屏重绘
+src/program.rs  把终端交给编辑器/opener：`exec` 替换或子进程等待
 src/config.rs   ~/.config/jk.toml 的读写、校验、列宽/浮层高度检查、openers、默认模板
 src/app.rs      浏览状态与按键分发（纯逻辑，不依赖终端）、选择模式与两个缓冲区
 src/fs.rs       目录读取、排序、文本判定、预览读取、f 用的递归遍历
@@ -383,9 +402,9 @@ install.sh           免 Rust 安装脚本（优先用 dist/jk）
 `src/fzf.rs` 只用 std（几处 `extern "C"` 调 `posix_openpt/setsid/ioctl` 开 pty），没有新增 crate。
 
 ```sh
-cargo test                  # 165 个单元测试
+cargo test                  # 172 个单元测试
 cargo clippy --all-targets  # 无警告
-python3 scripts/smoke.py    # 240 项端到端检查，真开一个 pty 敲键盘
+python3 scripts/smoke.py    # 256 项端到端检查，真开一个 pty 敲键盘
 ```
 
 `scripts/smoke.py` 用临时 `HOME` 和临时目录运行，不会碰真实的配置、`/usr/local/bin` 或 shell 配置。

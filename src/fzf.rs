@@ -18,8 +18,8 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ratatui::style::{Color, Modifier, Style};
@@ -27,8 +27,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
 use crate::fs;
+use crate::tui::Screen;
 use crate::ui;
-use crate::Screen;
 
 /// How long one pass of the interactive loop waits before looking again.
 const TICK: Duration = Duration::from_millis(10);
@@ -216,8 +216,7 @@ impl Grid {
             return;
         }
         self.cells.drain(0..width);
-        self.cells
-            .extend(std::iter::repeat_n(Cell::BLANK, width));
+        self.cells.extend(std::iter::repeat_n(Cell::BLANK, width));
     }
 
     /// Text of a single row, used to read the match counter.
@@ -388,17 +387,23 @@ impl Parser {
             self.col = 0;
             self.line_feed();
         }
-        self.grid
-            .set(self.col, self.row, Cell {
+        self.grid.set(
+            self.col,
+            self.row,
+            Cell {
                 glyph: Glyph::Char(ch),
                 style: self.style,
-            });
+            },
+        );
         if width == 2 && self.col + 1 < cols {
-            self.grid
-                .set(self.col + 1, self.row, Cell {
+            self.grid.set(
+                self.col + 1,
+                self.row,
+                Cell {
                     glyph: Glyph::WideTail,
                     style: self.style,
-                });
+                },
+            );
         }
         self.col = (self.col + width).min(cols);
     }
@@ -515,9 +520,7 @@ impl Parser {
                 4 => self.style = self.style.add_modifier(Modifier::UNDERLINED),
                 7 => self.style = self.style.add_modifier(Modifier::REVERSED),
                 22 => {
-                    self.style = self
-                        .style
-                        .remove_modifier(Modifier::BOLD | Modifier::DIM);
+                    self.style = self.style.remove_modifier(Modifier::BOLD | Modifier::DIM);
                 }
                 23 => self.style = self.style.remove_modifier(Modifier::ITALIC),
                 24 => self.style = self.style.remove_modifier(Modifier::UNDERLINED),
@@ -798,10 +801,14 @@ pub fn test_grid(lines: &[&str]) -> Grid {
     let mut grid = Grid::new(cols, rows);
     for (row, line) in lines.iter().enumerate() {
         for (col, ch) in line.chars().enumerate() {
-            grid.set(col as u16, row as u16, Cell {
-                glyph: Glyph::Char(ch),
-                style: Style::new(),
-            });
+            grid.set(
+                col as u16,
+                row as u16,
+                Cell {
+                    glyph: Glyph::Char(ch),
+                    style: Style::new(),
+                },
+            );
         }
     }
     grid
@@ -862,10 +869,7 @@ mod tests {
         let mut parser = Parser::new(10, 1);
         parser.feed(b"\x1b[38;5;196mx\x1b[48;2;1;2;3my");
         assert_eq!(parser.grid().cell(0, 0).style.fg, Some(Color::Indexed(196)));
-        assert_eq!(
-            parser.grid().cell(1, 0).style.bg,
-            Some(Color::Rgb(1, 2, 3))
-        );
+        assert_eq!(parser.grid().cell(1, 0).style.bg, Some(Color::Rgb(1, 2, 3)));
     }
 
     #[test]

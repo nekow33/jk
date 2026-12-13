@@ -113,23 +113,46 @@ struct CachedPreview {
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
+    /// Whether the preview was built with dotfiles visible.
+    show_hidden: bool,
     preview: Preview,
 }
 
 impl CachedPreview {
-    fn new(entry: &Entry, preview: Preview) -> Self {
+    fn new(entry: &Entry, show_hidden: bool, preview: Preview) -> Self {
         Self {
             path: entry.path.clone(),
             size: entry.size,
             modified: entry.modified,
+            show_hidden,
             preview,
         }
     }
 
     /// Whether this cache entry still describes `entry`.
-    fn matches(&self, entry: &Entry) -> bool {
-        self.path == entry.path && self.size == entry.size && self.modified == entry.modified
+    ///
+    /// A directory does not change its size or modification time when only the
+    /// set of visible names changes, so the toggle is part of the key.
+    fn matches(&self, entry: &Entry, show_hidden: bool) -> bool {
+        self.path == entry.path
+            && self.size == entry.size
+            && self.modified == entry.modified
+            && self.show_hidden == show_hidden
     }
+}
+
+/// The left column: the directory above, kept while it still describes `cwd`.
+///
+/// Re-listing the parent walks every entry it holds, while the column only ever
+/// shows the rows around `cwd`; reusing the listing until `cwd` itself changes
+/// (which its modification time shows) makes moving inside a huge directory
+/// cheap.
+struct ParentListing {
+    directory: PathBuf,
+    show_hidden: bool,
+    cwd_modified: Option<SystemTime>,
+    entries: Vec<Entry>,
+    index: Option<usize>,
 }
 
 /// Which file operation is waiting for its confirming key.
@@ -184,10 +207,8 @@ pub struct App {
     pub cursor: usize,
     /// First entry of `cwd` shown in the middle column (scroll offset).
     pub offset: usize,
-    /// Visible entries of the parent directory.
-    pub parent_entries: Vec<Entry>,
-    /// Index of `cwd` inside [`App::parent_entries`].
-    pub parent_index: Option<usize>,
+    /// The directory above, for the left column.
+    parent: Option<ParentListing>,
     /// What the right column shows.
     pub preview: Preview,
     /// Whether dotfiles are listed.
@@ -200,6 +221,10 @@ pub struct App {
     pub viewport_rows: usize,
     /// Whether text files get a content preview (from the configuration).
     pub text_preview: bool,
+    /// Whether the editor and openers run as children instead of replacing jk.
+    pub return_after_edit: bool,
+    /// Editor configured for text files, if any.
+    pub editor: Option<String>,
     /// Whether `f` may run fzf (from the configuration).
     pub fuzzy_search: bool,
     /// How tall the `f` overlay may get, in percent of the screen.
@@ -265,14 +290,15 @@ impl App {
             entries: Vec::new(),
             cursor: 0,
             offset: 0,
-            parent_entries: Vec::new(),
-            parent_index: None,
+            parent: None,
             preview: Preview::None,
             show_hidden: config.show_hidden,
             quit_window: QUIT_WINDOW,
             status: None,
             viewport_rows: 10,
             text_preview: config.text_preview,
+            return_after_edit: config.return_after_edit,
+            editor: config.editor.clone(),
             fuzzy_search: config.fuzzy_search,
             fzf_height: config.fzf_height,
             columns: config.columns,
@@ -322,10 +348,26 @@ impl App {
 
     /// Classifies the parent entries the left column is about to show.
     pub fn classify_parent(&mut self, start: usize, height: usize) {
-        let end = (start + height).min(self.parent_entries.len());
+        let Some(parent) = &mut self.parent else {
+            return;
+        };
+        let end = (start + height).min(parent.entries.len());
         for index in start..end {
-            classify_entry(&mut self.parent_entries, index);
+            classify_entry(&mut parent.entries, index);
         }
+    }
+
+    /// Entries of the parent directory, for the left column.
+    pub fn parent_entries(&self) -> &[Entry] {
+        match &self.parent {
+            Some(parent) => &parent.entries,
+            None => &[],
+        }
+    }
+
+    /// Index of `cwd` inside [`App::parent_entries`], when it is listed there.
+    pub fn parent_index(&self) -> Option<usize> {
+        self.parent.as_ref().and_then(|parent| parent.index)
     }
 
     /// Handles one key press, returning an exit request when the key ends the session.
@@ -441,9 +483,7 @@ impl App {
                 .confirm
                 .is_some_and(|(_, at)| at.elapsed() > self.confirm_window)
         });
-        if expired
-            && let Some(selection) = self.selection.as_mut()
-        {
+        if expired && let Some(selection) = self.selection.as_mut() {
             selection.confirm = None;
         }
         expired
@@ -474,7 +514,10 @@ impl App {
 
         // A pending confirmation answers only to its own key; anything else
         // cancels it and stays in selection mode, so a stray key cannot delete.
-        if let Some((operation, at)) = self.selection.as_ref().and_then(|selection| selection.confirm)
+        if let Some((operation, at)) = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.confirm)
         {
             let pressed = match key.code {
                 KeyCode::Char('d') if !ctrl => Some(Operation::Delete),
@@ -482,9 +525,7 @@ impl App {
                 _ => None,
             };
             match pressed {
-                Some(pressed)
-                    if pressed == operation && at.elapsed() <= self.confirm_window =>
-                {
+                Some(pressed) if pressed == operation && at.elapsed() <= self.confirm_window => {
                     self.confirm_operation(operation);
                 }
                 Some(pressed) => self.arm_operation(pressed),
@@ -601,7 +642,12 @@ impl App {
         self.delete_buffer = moved;
         let deleted = self.delete_buffer.len();
         self.reload_keeping_cursor();
-        self.status = Some(summary("deleted", deleted, errors, Some("p to paste them back")));
+        self.status = Some(summary(
+            "deleted",
+            deleted,
+            errors,
+            Some("p to paste them back"),
+        ));
     }
 
     /// Remembers `paths` for `pc`.
@@ -646,7 +692,11 @@ impl App {
         }
         self.paste_prompt = false;
         let sources = std::mem::take(&mut self.delete_buffer);
-        let (restored, errors) = ops::restore_into(&sources, &self.cwd);
+        let (restored, failed, errors) = ops::restore_into(&sources, &self.cwd);
+        // Entries that could not come back stay in the buffer, so a second `pd`
+        // can put them where they actually belong instead of losing them when
+        // the session (and with it the trash) ends.
+        self.delete_buffer = failed;
         self.reload_keeping_cursor();
         self.status = Some(summary("pasted", restored, errors, None));
     }
@@ -661,6 +711,14 @@ impl App {
         let (copied, errors) = ops::copy_into(&sources, &self.cwd);
         self.reload_keeping_cursor();
         self.status = Some(summary("pasted", copied, errors, None));
+    }
+
+    /// Reloads the directory after an external program changed it.
+    ///
+    /// Used when the editor (or an opener) comes back: the cursor stays where it
+    /// was, while sizes, timestamps and the preview are read again.
+    pub fn refresh(&mut self) {
+        self.reload_keeping_cursor();
     }
 
     /// Reloads the listing, keeping the cursor as close as possible.
@@ -861,17 +919,26 @@ impl App {
 
         if candidates.len() == 1 {
             prompt.input = candidates[0].clone();
-            prompt.completion = Some(Completion { candidates, next: 0 });
+            prompt.completion = Some(Completion {
+                candidates,
+                next: 0,
+            });
             return;
         }
 
         let shared = longest_common_prefix(&candidates);
         if shared.len() > input.len() {
             prompt.input = shared;
-            prompt.completion = Some(Completion { candidates, next: 0 });
+            prompt.completion = Some(Completion {
+                candidates,
+                next: 0,
+            });
         } else {
             prompt.input = candidates[0].clone();
-            prompt.completion = Some(Completion { candidates, next: 1 });
+            prompt.completion = Some(Completion {
+                candidates,
+                next: 1,
+            });
         }
     }
 
@@ -1020,7 +1087,8 @@ impl App {
     }
 
     /// `O`: remember the current directory.
-    fn bookmark_current(&mut self) {        let path = self.cwd.clone();
+    fn bookmark_current(&mut self) {
+        let path = self.cwd.clone();
         if self
             .bookmarks
             .iter()
@@ -1049,7 +1117,11 @@ impl App {
 
     /// Jumps to the highlighted bookmark and closes the list.
     fn enter_bookmark(&mut self) {
-        let cursor = self.picker.as_ref().map(|picker| picker.cursor).unwrap_or(0);
+        let cursor = self
+            .picker
+            .as_ref()
+            .map(|picker| picker.cursor)
+            .unwrap_or(0);
         self.picker = None;
         if cursor == 0 {
             // The first row is the current directory: nothing to move to.
@@ -1193,23 +1265,39 @@ impl App {
         self.refresh_preview();
     }
 
-    /// Recomputes parent listing and the index of the current directory in it.
+    /// Recomputes the parent listing, reusing it while nothing changed.
+    ///
+    /// A listing of the parent costs a `lstat` per entry, and it is only needed
+    /// again when `cwd` itself moved or changed; its modification time answers
+    /// that with a single call.
     fn update_parent(&mut self) {
-        let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
-            self.parent_entries.clear();
-            self.parent_index = None;
+        let Some(directory) = self.cwd.parent().map(Path::to_path_buf) else {
+            self.parent = None;
             return;
         };
-        match fs::read_dir(&parent, self.show_hidden) {
-            Ok(entries) => {
-                self.parent_index = entries.iter().position(|entry| entry.path == self.cwd);
-                self.parent_entries = entries;
-            }
-            Err(_) => {
-                self.parent_entries.clear();
-                self.parent_index = None;
-            }
+        let cwd_modified = std::fs::metadata(&self.cwd)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if self.parent.as_ref().is_some_and(|parent| {
+            parent.directory == directory
+                && parent.show_hidden == self.show_hidden
+                && parent.cwd_modified == cwd_modified
+        }) {
+            return;
         }
+        self.parent = match fs::read_dir(&directory, self.show_hidden) {
+            Ok(entries) => {
+                let index = entries.iter().position(|entry| entry.path == self.cwd);
+                Some(ParentListing {
+                    directory,
+                    show_hidden: self.show_hidden,
+                    cwd_modified,
+                    entries,
+                    index,
+                })
+            }
+            Err(_) => None,
+        };
     }
 
     /// Rebuilds the right-hand preview for the current selection.
@@ -1223,28 +1311,33 @@ impl App {
             return;
         };
         classify_entry(&mut self.entries, index);
-        let entry = self.entries[index].clone();
         // Text previews can be turned off; classification is unaffected, so
         // Enter still opens the editor.
-        if entry.kind == fs::Kind::Text && !self.text_preview {
+        if self.entries[index].kind == fs::Kind::Text && !self.text_preview {
             self.preview = Preview::None;
             return;
         }
 
-        if let Some(position) = self
+        // Previews hold their lines behind an `Rc`, so remembering one costs a
+        // pointer copy instead of cloning every line on each cursor move.
+        let show_hidden = self.show_hidden;
+        let position = self
             .preview_cache
             .iter()
-            .position(|cached| cached.matches(&entry))
-        {
+            .position(|cached| cached.matches(&self.entries[index], show_hidden));
+        if let Some(position) = position {
             let cached = self.preview_cache.remove(position);
             self.preview = cached.preview.clone();
             self.preview_cache.insert(0, cached);
             return;
         }
 
-        let preview = fs::preview_for(&entry, self.show_hidden);
+        let preview = fs::preview_for(&self.entries[index], show_hidden);
         self.preview = preview.clone();
-        self.preview_cache.insert(0, CachedPreview::new(&entry, preview));
+        self.preview_cache.insert(
+            0,
+            CachedPreview::new(&self.entries[index], show_hidden, preview),
+        );
         self.preview_cache.truncate(PREVIEW_CACHE);
     }
 
@@ -1409,7 +1502,8 @@ fn summary(verb: &str, count: usize, errors: Vec<String>, hint: Option<&str>) ->
 /// Canonicalizes when possible, falling back to the path as given.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}/// Name of a quit key, or `None` for every other key.
+}
+/// Name of a quit key, or `None` for every other key.
 fn quit_label(key: &KeyEvent) -> Option<&'static str> {
     match key.code {
         KeyCode::Esc => Some("Esc"),
@@ -1578,7 +1672,10 @@ mod tests {
         for code in [KeyCode::Char('q'), KeyCode::Esc] {
             assert_eq!(app.on_key(key(code)), None);
             assert!(
-                app.status.as_deref().unwrap_or("").contains("again to quit"),
+                app.status
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("again to quit"),
                 "{:?}",
                 app.status
             );
@@ -1614,7 +1711,11 @@ mod tests {
 
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), None);
         app.on_key(key(KeyCode::Char('j')));
-        assert_eq!(app.on_key(key(KeyCode::Char('q'))), None, "the prompt was reset");
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('q'))),
+            None,
+            "the prompt was reset"
+        );
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), Some(Exit::Cancel));
         let _ = stdfs::remove_dir_all(&dir);
     }
@@ -1628,7 +1729,11 @@ mod tests {
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), None);
         std::thread::sleep(Duration::from_millis(30));
         assert!(app.expire_pending_quit(), "the prompt should be gone");
-        assert_eq!(app.on_key(key(KeyCode::Char('q'))), None, "needs two fresh presses");
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('q'))),
+            None,
+            "needs two fresh presses"
+        );
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), Some(Exit::Cancel));
         let _ = stdfs::remove_dir_all(&dir);
     }
@@ -1686,7 +1791,10 @@ mod tests {
         app.on_key(key(KeyCode::Char('O')));
         assert_eq!(app.bookmarks.len(), 1, "no duplicate entries");
         assert!(
-            app.status.as_deref().unwrap_or("").contains("already bookmarked"),
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("already bookmarked"),
             "{:?}",
             app.status
         );
@@ -1816,7 +1924,10 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.cwd, canonical(&dir));
         assert!(
-            app.status.as_deref().unwrap_or("").contains("not a directory"),
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("not a directory"),
             "{:?}",
             app.status
         );
@@ -1828,7 +1939,10 @@ mod tests {
         let dir = scratch_dir("picker-empty");
         let mut app = App::new(&dir, &Config::default()).unwrap();
         app.on_key(key(KeyCode::Char('o')));
-        assert!(app.picker.is_some(), "the current directory is always a row");
+        assert!(
+            app.picker.is_some(),
+            "the current directory is always a row"
+        );
         assert_eq!(app.picker.as_ref().unwrap().cursor, 0);
         assert_eq!(
             app.on_key(key(KeyCode::Char('o'))),
@@ -1932,10 +2046,16 @@ mod tests {
         app.on_key(key(KeyCode::Char('d')));
         app.on_key(key(KeyCode::Char('D')));
         assert!(app.bookmarks.is_empty());
-        assert!(app.picker.is_some(), "the current directory row is still there");
+        assert!(
+            app.picker.is_some(),
+            "the current directory row is still there"
+        );
         assert_eq!(app.picker.as_ref().unwrap().cursor, 0);
         assert!(
-            app.status.as_deref().unwrap_or("").contains("bookmark removed"),
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("bookmark removed"),
             "{:?}",
             app.status
         );
@@ -2018,7 +2138,10 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
 
         assert_eq!(app.cwd, canonical(&dir));
-        assert_eq!(app.selected().map(|entry| entry.name.as_str()), Some("note.txt"));
+        assert_eq!(
+            app.selected().map(|entry| entry.name.as_str()),
+            Some("note.txt")
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 
@@ -2033,7 +2156,11 @@ mod tests {
 
         let prompt = app.prompt.as_ref().expect("the prompt stays open");
         assert!(
-            prompt.error.as_deref().unwrap_or("").contains("no such path"),
+            prompt
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no such path"),
             "{:?}",
             prompt.error
         );
@@ -2090,7 +2217,11 @@ mod tests {
         app.on_key(key(KeyCode::Char(':')));
         type_text(&mut app, "zzz");
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.prompt.as_ref().unwrap().input, "zzz", "the text is kept");
+        assert_eq!(
+            app.prompt.as_ref().unwrap().input,
+            "zzz",
+            "the text is kept"
+        );
         assert_eq!(
             app.prompt.as_ref().unwrap().hint.as_deref(),
             Some("no matches")
@@ -2304,7 +2435,10 @@ mod tests {
             "the cursor lands on the file"
         );
         assert!(
-            app.status.as_deref().unwrap_or("").contains("not a text file"),
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("not a text file"),
             "{:?}",
             app.status
         );
@@ -2353,7 +2487,10 @@ mod tests {
         let mut app = App::new(&dir, &Config::default()).unwrap();
         assert_eq!(app.pick_from_fzf("gone.txt"), None);
         assert!(
-            app.status.as_deref().unwrap_or("").contains("no longer here"),
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer here"),
             "{:?}",
             app.status
         );
@@ -2527,15 +2664,24 @@ mod tests {
         app.goto(2); // note.txt
         app.on_key(key(KeyCode::Char('v')));
         app.on_key(key(KeyCode::Char('d')));
-        assert!(dir.join("note.txt").exists(), "one d only arms the confirmation");
+        assert!(
+            dir.join("note.txt").exists(),
+            "one d only arms the confirmation"
+        );
         assert!(app.selection.as_ref().unwrap().confirm.is_some());
 
         app.on_key(key(KeyCode::Char('d')));
         assert!(!dir.join("note.txt").exists(), "the entry is gone");
-        assert!(app.selection.is_none(), "selection mode ends after the delete");
+        assert!(
+            app.selection.is_none(),
+            "selection mode ends after the delete"
+        );
         assert_eq!(app.delete_buffer.len(), 1);
         assert!(
-            app.status.as_deref().unwrap_or("").contains("deleted 1 item"),
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("deleted 1 item"),
             "{:?}",
             app.status
         );
@@ -2544,7 +2690,12 @@ mod tests {
         assert!(app.paste_prompt);
         app.on_key(key(KeyCode::Char('d')));
         assert!(dir.join("note.txt").exists(), "paste puts it back");
-        assert!(app.status.as_deref().unwrap_or("").contains("pasted 1 item"));
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("pasted 1 item")
+        );
         assert!(app.delete_buffer.is_empty(), "the buffer is spent");
         let _ = stdfs::remove_dir_all(&dir);
         let _ = stdfs::remove_dir_all(&trash);
@@ -2574,7 +2725,10 @@ mod tests {
         app.on_key(key(KeyCode::Char('p')));
         app.on_key(key(KeyCode::Char('d')));
         assert!(dir.join("beta").exists(), "the newest delete comes back");
-        assert!(!dir.join("note.txt").exists(), "the older one stays deleted");
+        assert!(
+            !dir.join("note.txt").exists(),
+            "the older one stays deleted"
+        );
         let _ = stdfs::remove_dir_all(&dir);
         let _ = stdfs::remove_dir_all(&trash);
     }
@@ -2586,14 +2740,20 @@ mod tests {
         app.goto(2); // note.txt
         app.on_key(key(KeyCode::Char('v')));
         app.on_key(key(KeyCode::Char('c')));
-        assert!(app.copy_buffer.is_empty(), "one c only arms the confirmation");
+        assert!(
+            app.copy_buffer.is_empty(),
+            "one c only arms the confirmation"
+        );
         app.on_key(key(KeyCode::Char('c')));
         assert_eq!(app.copy_buffer, vec![dir.join("note.txt")]);
         assert!(app.selection.is_none());
 
         app.on_key(key(KeyCode::Char('p')));
         app.on_key(key(KeyCode::Char('c')));
-        assert!(dir.join("note.txt.1").exists(), "collisions get a .1 suffix");
+        assert!(
+            dir.join("note.txt.1").exists(),
+            "collisions get a .1 suffix"
+        );
         app.on_key(key(KeyCode::Char('p')));
         app.on_key(key(KeyCode::Char('c')));
         assert!(dir.join("note.txt.2").exists());
@@ -2654,7 +2814,10 @@ mod tests {
 
         app.on_key(key(KeyCode::Char('p')));
         app.on_key(key(KeyCode::Char('d')));
-        assert!(app.paste_prompt, "an empty buffer does not close the prompt");
+        assert!(
+            app.paste_prompt,
+            "an empty buffer does not close the prompt"
+        );
         assert!(!dir.join("note.txt.1").exists());
 
         app.on_key(key(KeyCode::Char('c')));
@@ -2709,10 +2872,7 @@ mod tests {
 
     #[test]
     fn an_empty_directory_has_nothing_to_select() {
-        let dir = std::env::temp_dir().join(format!(
-            "jk-app-select-empty-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("jk-app-select-empty-{}", std::process::id()));
         let _ = stdfs::remove_dir_all(&dir);
         stdfs::create_dir_all(&dir).unwrap();
         let mut app = App::new(&dir, &Config::default()).unwrap();
@@ -2720,5 +2880,57 @@ mod tests {
         assert!(app.selection.is_none());
         assert_eq!(app.status.as_deref(), Some("nothing to select"));
         let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_directory_preview_follows_the_hidden_toggle() {
+        let dir = scratch_dir("preview-hidden");
+        stdfs::write(dir.join("alpha").join(".secret"), b"x").unwrap();
+        stdfs::write(dir.join("alpha").join("shown.txt"), b"x").unwrap();
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(0); // alpha
+        assert_eq!(preview_entries(&app), 2, "dotfiles are shown at startup");
+
+        app.on_key(key(KeyCode::Char('.')));
+        assert_eq!(preview_entries(&app), 1, "hiding them rebuilds the preview");
+
+        app.on_key(key(KeyCode::Char('.')));
+        assert_eq!(
+            preview_entries(&app),
+            2,
+            "and showing them rebuilds it again"
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_paste_keeps_the_entries_in_the_buffer() {
+        let dir = scratch_dir("select-paste-fail");
+        let trash = trash_dir("select-paste-fail");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.trash_root = Some(trash.clone());
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(!dir.join("note.txt").exists());
+
+        // The directory the entry belongs in is gone, so it cannot come back.
+        stdfs::remove_dir_all(&app.cwd).unwrap();
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.delete_buffer.len(), 1, "the entry stays recoverable");
+        assert!(app.delete_buffer[0].exists(), "it is still in the trash");
+
+        let _ = stdfs::remove_dir_all(&trash);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    /// How many entries the right column lists, for directory previews.
+    fn preview_entries(app: &App) -> usize {
+        match &app.preview {
+            Preview::Dir { entries, .. } => entries.len(),
+            other => panic!("expected a directory preview, got {other:?}"),
+        }
     }
 }

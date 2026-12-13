@@ -8,6 +8,7 @@
 //! editor = "/usr/bin/nvim"   # 编辑器，缺省用 $VISUAL / $EDITOR
 //! text_preview = true        # 右列是否预览文本文件
 //! show_hidden = true         # 是否列出点文件（`.` 键只在运行期切换）
+//! return_after_edit = false  # 编辑器/opener 退出后回到 jk（默认替换 jk）
 //! fuzzy_search = false       # `f` 是否用 fzf 模糊搜索当前目录
 //! bookmarks = ["/etc", "/root/Documents"]   # 由 O 键写入
 //!
@@ -52,6 +53,12 @@ show_hidden = true
 # only an explicit `--cwd-file=PATH` on the command line still writes.
 write_cwd_file = true
 
+# Keep jk alive while the editor (or an `[openers]` program) runs: it becomes a
+# child process, and when it exits jk comes back with the same directory and
+# cursor, reloading what changed on disk. Off by default, where the editor
+# replaces jk (exec) and jk is gone once it starts.
+return_after_edit = false
+
 # Let `f` search the current directory with fzf (needs fzf on PATH).
 # `/` searches on its own, without fzf and whatever this is set to.
 fuzzy_search = false
@@ -89,6 +96,8 @@ pub struct Config {
     pub show_hidden: bool,
     /// Whether the directory under the cursor is written to a cwd file on exit.
     pub write_cwd_file: bool,
+    /// Whether the editor and openers run as children instead of replacing jk.
+    pub return_after_edit: bool,
     /// Whether `f` may run fzf over the current directory.
     pub fuzzy_search: bool,
     /// Maximum height of the `f` overlay, in percent of the screen.
@@ -108,6 +117,7 @@ impl Default for Config {
             text_preview: true,
             show_hidden: true,
             write_cwd_file: true,
+            return_after_edit: false,
             fuzzy_search: false,
             fzf_height: DEFAULT_FZF_HEIGHT,
             columns: DEFAULT_COLUMNS,
@@ -205,10 +215,7 @@ pub fn parse(text: &str) -> Loaded {
     // Extension keys are normalized so `.PDF`, `PDF` and `pdf` all work.
     let mut openers = BTreeMap::new();
     for (extension, program) in raw.openers {
-        let extension = extension
-            .trim()
-            .trim_start_matches('.')
-            .to_lowercase();
+        let extension = extension.trim().trim_start_matches('.').to_lowercase();
         let program = program.trim().to_string();
         if !extension.is_empty() && !program.is_empty() {
             openers.insert(extension, program);
@@ -221,6 +228,7 @@ pub fn parse(text: &str) -> Loaded {
             text_preview: raw.text_preview,
             show_hidden: raw.show_hidden,
             write_cwd_file: raw.write_cwd_file,
+            return_after_edit: raw.return_after_edit,
             fuzzy_search: raw.fuzzy_search,
             fzf_height,
             columns,
@@ -276,7 +284,9 @@ pub fn save_bookmarks_to(path: &Path, bookmarks: &[PathBuf]) -> Result<(), Strin
                 summary(&err.to_string())
             )
         })?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => toml::Value::Table(toml::Table::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            toml::Value::Table(toml::Table::new())
+        }
         Err(err) => return Err(format!("{}: {err}", shorten(path))),
     };
 
@@ -339,6 +349,7 @@ struct RawConfig {
     text_preview: bool,
     show_hidden: bool,
     write_cwd_file: bool,
+    return_after_edit: bool,
     fuzzy_search: bool,
     columns: RawColumns,
     fzf: RawFzf,
@@ -353,6 +364,7 @@ impl Default for RawConfig {
             text_preview: true,
             show_hidden: true,
             write_cwd_file: true,
+            return_after_edit: false,
             fuzzy_search: false,
             columns: RawColumns::default(),
             fzf: RawFzf::default(),
@@ -418,7 +430,10 @@ mod tests {
     #[test]
     fn editor_is_read_verbatim() {
         let loaded = parse("editor = \"/opt/my editor/bin/nvim\"");
-        assert_eq!(loaded.config.editor.as_deref(), Some("/opt/my editor/bin/nvim"));
+        assert_eq!(
+            loaded.config.editor.as_deref(),
+            Some("/opt/my editor/bin/nvim")
+        );
         assert_eq!(loaded.config.columns, DEFAULT_COLUMNS);
     }
 
@@ -505,6 +520,13 @@ mod tests {
     }
 
     #[test]
+    fn returning_after_editing_is_off_unless_enabled() {
+        assert!(!parse("").config.return_after_edit, "off by default");
+        assert!(!parse("return_after_edit = false").config.return_after_edit);
+        assert!(parse("return_after_edit = true").config.return_after_edit);
+    }
+
+    #[test]
     fn fuzzy_search_is_off_unless_enabled() {
         assert!(!parse("").config.fuzzy_search, "off by default");
         assert!(!parse("fuzzy_search = false").config.fuzzy_search);
@@ -576,7 +598,10 @@ mod tests {
         let dir = scratch_dir("create");
         let file = dir.join("nested").join("jk.toml");
         save_bookmarks_to(&file, &[PathBuf::from("/tmp")]).unwrap();
-        assert_eq!(load_from(&file).config.bookmarks, vec![PathBuf::from("/tmp")]);
+        assert_eq!(
+            load_from(&file).config.bookmarks,
+            vec![PathBuf::from("/tmp")]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

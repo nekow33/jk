@@ -39,8 +39,7 @@ pub fn draw_with(
     if area.width == 0 || area.height == 0 {
         return None;
     }
-    let [main, status] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let [left_share, middle_share, right_share] = app.columns;
 
     if app.cwd.parent().is_some() {
@@ -120,12 +119,19 @@ fn draw_parent(buf: &mut Buffer, area: Rect, app: &mut App) {
     let title = truncate_left(&title, area.width.saturating_sub(2) as usize);
     let inner = render_block(buf, area, title, None);
     let width = inner.width as usize;
-    let total = app.parent_entries.len();
-    let offset = centered_offset(app.parent_index, total, inner.height as usize);
+    let total = app.parent_entries().len();
+    let index = app.parent_index();
+    let offset = centered_offset(index, total, inner.height as usize);
     app.classify_parent(offset, inner.height as usize);
-    render_rows(buf, inner, offset, total, app.parent_index, |_| false, |index| {
-        entry_row(&app.parent_entries[index], width)
-    });
+    render_rows(
+        buf,
+        inner,
+        offset,
+        total,
+        index,
+        |_| false,
+        |row| entry_row(&app.parent_entries()[row], width),
+    );
 }
 
 /// Middle column: the current directory and its cursor.
@@ -160,7 +166,10 @@ fn draw_preview(buf: &mut Buffer, area: Rect, app: &App) {
         Some(entry) => entry.name.clone(),
         None => "preview".to_string(),
     };
-    let title = truncate(&fs::sanitize_line(&title), area.width.saturating_sub(2) as usize);
+    let title = truncate(
+        &fs::sanitize_line(&title),
+        area.width.saturating_sub(2) as usize,
+    );
     let width = area.width.saturating_sub(2) as usize;
 
     let bottom = match &app.preview {
@@ -195,17 +204,25 @@ fn draw_preview(buf: &mut Buffer, area: Rect, app: &App) {
         Preview::Text { lines, .. } => lines.len(),
         Preview::None => 0,
     };
-    render_rows(buf, inner, 0, total, None, |_| false, |index| match &app.preview {
-        Preview::Dir { entries, .. } => entry_row(&entries[index], width),
-        Preview::Text { lines, .. } => Row::parts(vec![
-            (
-                format!("{:>width$} ", index + 1, width = GUTTER - 1),
-                Style::new().fg(Color::DarkGray),
-            ),
-            (lines[index].clone(), Style::new().fg(Color::Gray)),
-        ]),
-        Preview::None => Row::text(String::new(), Style::new()),
-    });
+    render_rows(
+        buf,
+        inner,
+        0,
+        total,
+        None,
+        |_| false,
+        |index| match &app.preview {
+            Preview::Dir { entries, .. } => entry_row(&entries[index], width),
+            Preview::Text { lines, .. } => Row::parts(vec![
+                (
+                    format!("{:>width$} ", index + 1, width = GUTTER - 1),
+                    Style::new().fg(Color::DarkGray),
+                ),
+                (lines[index].clone(), Style::new().fg(Color::Gray)),
+            ]),
+            Preview::None => Row::text(String::new(), Style::new()),
+        },
+    );
 }
 
 /// Bottom bar: key hints (or the last message) plus details about the selection.
@@ -228,10 +245,8 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
 
-    const HINTS: &str =
-        "j/k move  h/l up/down  Enter open  v select  p paste  / search  . hidden  O bookmark  o bookmarks  : path  q quit";
-    const HINTS_FUZZY: &str =
-        "j/k move  h/l up/down  Enter open  v select  p paste  / search  f fzf  . hidden  O bookmark  o bookmarks  : path  q quit";
+    const HINTS: &str = "j/k move  h/l up/down  Enter open  v select  p paste  / search  . hidden  O bookmark  o bookmarks  : path  q quit";
+    const HINTS_FUZZY: &str = "j/k move  h/l up/down  Enter open  v select  p paste  / search  f fzf  . hidden  O bookmark  o bookmarks  : path  q quit";
     let hints = if app.fuzzy_search { HINTS_FUZZY } else { HINTS };
     let (left, left_style) = match &app.status {
         Some(message) => (message.clone(), base.fg(Color::Yellow)),
@@ -336,9 +351,7 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App) {
         .border_style(border)
         .title(Line::from(Span::styled(
             " bookmarks ",
-            Style::new()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )))
         .title_bottom(Line::from(Span::styled(hint, hint_style)));
     let inner = block.inner(rect);
@@ -348,24 +361,30 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App) {
     // Row 0 is the current directory, the bookmarks follow it.
     let total = app.bookmarks.len() + 1;
     let offset = centered_offset(Some(picker.cursor), total, inner.height as usize);
-    render_rows(buf, inner, offset, total, Some(picker.cursor), |_| false, |index| {
-        if index == 0 {
-            Row::text(
-                truncate(&format!("./  {}", fs::display_path(&app.cwd)), row_width),
-                Style::new()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Row::text(
-                truncate(
-                    &fs::display_path(&fs::expand_home(&app.bookmarks[index - 1])),
-                    row_width,
-                ),
-                Style::new().fg(Color::White),
-            )
-        }
-    });
+    render_rows(
+        buf,
+        inner,
+        offset,
+        total,
+        Some(picker.cursor),
+        |_| false,
+        |index| {
+            if index == 0 {
+                Row::text(
+                    truncate(&format!("./  {}", fs::display_path(&app.cwd)), row_width),
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Row::text(
+                    truncate(
+                        &fs::display_path(&fs::expand_home(&app.bookmarks[index - 1])),
+                        row_width,
+                    ),
+                    Style::new().fg(Color::White),
+                )
+            }
+        },
+    );
 }
 
 /// The `:` path prompt, drawn in place of the key hints.
@@ -405,7 +424,8 @@ fn draw_search(buf: &mut Buffer, area: Rect, search: &Search, base: Style) {
     if notice.is_empty() {
         return;
     }
-    let remaining = width.saturating_sub(MARKER_WIDTH + (cursor as usize - area.x as usize - MARKER_WIDTH));
+    let remaining =
+        width.saturating_sub(MARKER_WIDTH + (cursor as usize - area.x as usize - MARKER_WIDTH));
     if remaining <= NOTICE_GAP {
         return;
     }
@@ -600,9 +620,7 @@ fn entry_row(entry: &Entry, width: usize) -> Row {
 /// Colour scheme borrowed from ranger: blue directories, cyan links, green executables.
 fn entry_style(entry: &Entry) -> Style {
     if entry.broken {
-        return Style::new()
-            .fg(Color::Red)
-            .add_modifier(Modifier::DIM);
+        return Style::new().fg(Color::Red).add_modifier(Modifier::DIM);
     }
     if entry.is_dir() {
         return Style::new()
@@ -745,7 +763,10 @@ mod tests {
         assert!(screen.contains("inner/"), "middle column lists entries");
         assert!(screen.contains("readme.txt"), "middle column lists files");
         // The right column previews the highlighted entry, the "inner" directory.
-        assert!(screen.contains("0 entries"), "preview shows the empty child dir");
+        assert!(
+            screen.contains("0 entries"),
+            "preview shows the empty child dir"
+        );
         assert!(
             screen.contains("j/k move") && screen.contains("O bookmark"),
             "status bar shows hints"
@@ -811,9 +832,7 @@ mod tests {
         draw(&mut buf, area, &mut app);
 
         let highlighted: Vec<u16> = (0..area.height)
-            .filter(|&y| {
-                (0..area.width).any(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED))
-            })
+            .filter(|&y| (0..area.width).any(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED)))
             .collect();
         // One row in the middle column, one row in the parent column.
         assert_eq!(highlighted.len(), 2, "highlighted rows: {highlighted:?}");
@@ -839,7 +858,11 @@ mod tests {
             .filter(|(_, ch)| *ch == '┌')
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(starts, vec![0, 10, 90], "10/80/10 should start panes at 0/10/90");
+        assert_eq!(
+            starts,
+            vec![0, 10, 90],
+            "10/80/10 should start panes at 0/10/90"
+        );
 
         let narrow = crate::config::Config {
             columns: [45, 10, 45],
@@ -856,7 +879,11 @@ mod tests {
             .filter(|(_, ch)| *ch == '┌')
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(starts, vec![0, 45, 55], "45/10/45 should start panes at 0/45/55");
+        assert_eq!(
+            starts,
+            vec![0, 45, 55],
+            "45/10/45 should start panes at 0/45/55"
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 
@@ -880,11 +907,8 @@ mod tests {
 
     #[test]
     fn the_root_directory_has_no_parent_column() {
-        let mut app = App::new(
-            std::path::Path::new("/"),
-            &crate::config::Config::default(),
-        )
-        .unwrap();
+        let mut app =
+            App::new(std::path::Path::new("/"), &crate::config::Config::default()).unwrap();
         let screen = render(&mut app, 100, 10);
         let starts: Vec<usize> = screen
             .lines()
@@ -920,7 +944,10 @@ mod tests {
         assert!(screen.contains("/tmp"), "{screen}");
         assert!(screen.contains("/etc"), "{screen}");
         assert!(screen.contains("d delete"), "the hint explains deletion");
-        assert!(screen.contains("o exit here"), "the hint explains the second o");
+        assert!(
+            screen.contains("o exit here"),
+            "the hint explains the second o"
+        );
 
         // `d` on a bookmark row turns the box into a delete confirmation.
         app.on_key(crossterm::event::KeyEvent::new(
@@ -1051,7 +1078,10 @@ mod tests {
         assert!(out.contains("▌ pick"), "{out}");
         assert!(out.contains("1/20"), "{out}");
         assert!(out.contains("f: pick"), "{out}");
-        assert!(out.starts_with('┌'), "the browser keeps the rows above: {out}");
+        assert!(
+            out.starts_with('┌'),
+            "the browser keeps the rows above: {out}"
+        );
         assert_eq!(cursor, Some(Position::new(5, 11)), "cursor is placed");
 
         // Without a finder nothing is painted and no cursor is requested.

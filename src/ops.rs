@@ -48,8 +48,21 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// Copies `source` to `target`, recursively, keeping symlinks as symlinks.
 ///
 /// Special files (FIFOs, sockets, device nodes) are skipped: reading one can
-/// block forever, and they have no useful content to duplicate.
+/// block forever, and they have no useful content to duplicate. A failed copy
+/// takes the half-written target with it, so a retry starts from a free name
+/// instead of finding a truncated tree under `name.1`.
 pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let fresh = fs::symlink_metadata(target).is_err();
+    copy_tree_at(source, target).inspect_err(|_| {
+        if fresh {
+            let _ = remove_tree(target);
+        }
+    })
+}
+
+/// [`copy_tree`] without the cleanup, so a recursive call cannot delete what
+/// its caller already copied.
+fn copy_tree_at(source: &Path, target: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(source)?;
     if meta.file_type().is_symlink() {
         let destination = fs::read_link(source)?;
@@ -68,7 +81,7 @@ pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
         for item in fs::read_dir(source)? {
             let item = item?;
             let name = item.file_name();
-            copy_tree(&item.path(), &target.join(name))?;
+            copy_tree_at(&item.path(), &target.join(name))?;
         }
         Ok(())
     } else if meta.is_file() {
@@ -142,28 +155,43 @@ pub fn copy_into(sources: &[PathBuf], target_dir: &Path) -> (usize, Vec<String>)
 }
 
 /// Moves trashed entries back into `target_dir`, naming around collisions.
-pub fn restore_into(trashed: &[PathBuf], target_dir: &Path) -> (usize, Vec<String>) {
+///
+/// Returns how many entries came back, the sources that did not (so the caller
+/// can keep them for another try) and the error messages.
+pub fn restore_into(trashed: &[PathBuf], target_dir: &Path) -> (usize, Vec<PathBuf>, Vec<String>) {
     let mut restored = 0;
+    let mut failed = Vec::new();
     let mut errors = Vec::new();
     for source in trashed {
         let Some(name) = source.file_name().map(OsString::from) else {
             errors.push(format!("{}: no file name", crate::fs::display_path(source)));
+            failed.push(source.clone());
             continue;
         };
         let target = free_name(target_dir, &name);
         match fs::rename(source, &target) {
             Ok(()) => restored += 1,
             Err(err) if crosses_filesystems(&err) => match copy_tree(source, &target) {
-                Ok(()) => match remove_tree(source) {
-                    Ok(()) => restored += 1,
-                    Err(err) => errors.push(format!("{}: {err}", crate::fs::display_path(source))),
-                },
-                Err(err) => errors.push(format!("{}: {err}", crate::fs::display_path(source))),
+                Ok(()) => {
+                    // The entry is back; a trash copy that stays behind is
+                    // dropped together with the trash directory on exit.
+                    restored += 1;
+                    if let Err(err) = remove_tree(source) {
+                        errors.push(format!("{}: {err}", crate::fs::display_path(source)));
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {err}", crate::fs::display_path(source)));
+                    failed.push(source.clone());
+                }
             },
-            Err(err) => errors.push(format!("{}: {err}", crate::fs::display_path(source))),
+            Err(err) => {
+                errors.push(format!("{}: {err}", crate::fs::display_path(source)));
+                failed.push(source.clone());
+            }
         }
     }
-    (restored, errors)
+    (restored, failed, errors)
 }
 
 /// A path in `dir` that is still free: `name`, else `name.1`, `name.2`, ...
@@ -216,7 +244,10 @@ mod tests {
     #[test]
     fn a_free_name_is_the_name_itself() {
         let dir = scratch_dir("free");
-        assert_eq!(free_name(&dir, &OsString::from("foo.txt")), dir.join("foo.txt"));
+        assert_eq!(
+            free_name(&dir, &OsString::from("foo.txt")),
+            dir.join("foo.txt")
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 
@@ -224,10 +255,16 @@ mod tests {
     fn names_grow_a_counter_after_the_extension() {
         let dir = scratch_dir("suffix");
         stdfs::write(dir.join("foo.txt"), b"one").unwrap();
-        assert_eq!(free_name(&dir, &OsString::from("foo.txt")), dir.join("foo.txt.1"));
+        assert_eq!(
+            free_name(&dir, &OsString::from("foo.txt")),
+            dir.join("foo.txt.1")
+        );
 
         stdfs::write(dir.join("foo.txt.1"), b"two").unwrap();
-        assert_eq!(free_name(&dir, &OsString::from("foo.txt")), dir.join("foo.txt.2"));
+        assert_eq!(
+            free_name(&dir, &OsString::from("foo.txt")),
+            dir.join("foo.txt.2")
+        );
 
         stdfs::create_dir_all(dir.join("dir")).unwrap();
         assert_eq!(free_name(&dir, &OsString::from("dir")), dir.join("dir.1"));
@@ -253,13 +290,24 @@ mod tests {
 
         let target = dir.join("target");
         copy_tree(&source, &target).unwrap();
-        assert_eq!(stdfs::read_to_string(target.join("a.txt")).unwrap(), "alpha");
+        assert_eq!(
+            stdfs::read_to_string(target.join("a.txt")).unwrap(),
+            "alpha"
+        );
         assert_eq!(
             stdfs::read_to_string(target.join("nested").join("b.txt")).unwrap(),
             "beta"
         );
-        assert!(stdfs::symlink_metadata(target.join("link")).unwrap().file_type().is_symlink());
-        assert_eq!(stdfs::read_link(target.join("link")).unwrap(), source.join("a.txt"));
+        assert!(
+            stdfs::symlink_metadata(target.join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            stdfs::read_link(target.join("link")).unwrap(),
+            source.join("a.txt")
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 
@@ -274,8 +322,16 @@ mod tests {
 
         let target = dir.join("target");
         copy_tree(&link, &target).unwrap();
-        assert!(stdfs::symlink_metadata(&target).unwrap().file_type().is_symlink());
-        assert!(stdfs::symlink_metadata(&real).unwrap().is_dir(), "target untouched");
+        assert!(
+            stdfs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            stdfs::symlink_metadata(&real).unwrap().is_dir(),
+            "target untouched"
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 
@@ -296,8 +352,9 @@ mod tests {
         assert!(!folder.exists());
         assert!(trash.join("batch-0").join("note.txt").exists());
 
-        let (restored, errors) = restore_into(&moved, &dir);
+        let (restored, failed, errors) = restore_into(&moved, &dir);
         assert!(errors.is_empty(), "{errors:?}");
+        assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(restored, 2);
         assert_eq!(stdfs::read_to_string(&file).unwrap(), "hello");
         assert!(dir.join("folder").join("inner").join("x.txt").exists());
@@ -313,11 +370,15 @@ mod tests {
 
         let (moved, _errors) = move_to_trash(std::slice::from_ref(&file), &trash, 0);
         stdfs::write(&file, b"new").unwrap();
-        let (restored, errors) = restore_into(&moved, &dir);
+        let (restored, failed, errors) = restore_into(&moved, &dir);
         assert!(errors.is_empty(), "{errors:?}");
+        assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(restored, 1);
         assert_eq!(stdfs::read_to_string(dir.join("note.txt")).unwrap(), "new");
-        assert_eq!(stdfs::read_to_string(dir.join("note.txt.1")).unwrap(), "old");
+        assert_eq!(
+            stdfs::read_to_string(dir.join("note.txt.1")).unwrap(),
+            "old"
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 
@@ -362,6 +423,45 @@ mod tests {
         remove_tree(&link).unwrap();
         assert!(stdfs::symlink_metadata(&link).is_err());
         assert!(stdfs::symlink_metadata(&real).unwrap().is_dir());
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_restore_hands_the_entry_back() {
+        let dir = scratch_dir("restore-fail");
+        let trash = dir.join("trash");
+        let file = dir.join("note.txt");
+        stdfs::write(&file, b"hello").unwrap();
+
+        let (moved, errors) = move_to_trash(std::slice::from_ref(&file), &trash, 0);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // The directory it belongs in is gone, so putting it back cannot work.
+        let missing = dir.join("missing");
+        let (restored, failed, errors) = restore_into(&moved, &missing);
+        assert_eq!(restored, 0);
+        assert_eq!(failed, moved, "the entry is still waiting in the trash");
+        assert!(!errors.is_empty());
+        assert_eq!(stdfs::read_to_string(&moved[0]).unwrap(), "hello");
+
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_an_existing_target_alone() {
+        let dir = scratch_dir("copy-fail");
+        let file = dir.join("a.txt");
+        stdfs::write(&file, b"alpha").unwrap();
+        let target = dir.join("target");
+        stdfs::create_dir_all(&target).unwrap();
+        stdfs::write(target.join("kept.txt"), b"kept").unwrap();
+
+        // Copying a file onto a directory fails; the directory must survive.
+        assert!(copy_tree(&file, &target).is_err());
+        assert_eq!(
+            stdfs::read_to_string(target.join("kept.txt")).unwrap(),
+            "kept"
+        );
         let _ = stdfs::remove_dir_all(&dir);
     }
 }

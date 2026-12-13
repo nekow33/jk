@@ -1723,6 +1723,117 @@ def main():
         else:
             print("  SKIP  fzf is not installed")
 
+        print("\n# returning from the editor")
+        back_home = os.path.join(tmp, "backhome")
+        os.makedirs(back_home)
+        write_config(back_home, "return_after_edit = true\n")
+        back_fixture = os.path.join(tmp, "backfix")
+        os.makedirs(back_fixture)
+        with open(os.path.join(back_fixture, "note.txt"), "w") as handle:
+            handle.write("alpha\nbeta\ngamma\n")
+        with open(os.path.join(back_fixture, "blob.bin"), "wb") as handle:
+            handle.write(b"\x00\x01")
+
+        back_editor = os.path.join(tmp, "back-editor.sh")
+        back_marker = os.path.join(tmp, "back-editor-ran")
+        with open(back_editor, "w") as handle:
+            handle.write(
+                "#!/bin/sh\ntouch %s\nprintf 'extra line\\n' >> \"$1\"\nexit 0\n" % back_marker
+            )
+        os.chmod(back_editor, 0o755)
+
+        session = Session(binary, cwd=back_fixture, env={"HOME": back_home, "EDITOR": back_editor})
+        try:
+            session.send(["G"])  # note.txt
+            session.send(["\r"], wait=1.2)
+            check("the editor runs as a child", os.path.isfile(back_marker))
+            check("jk comes back after the editor", session.stays_alive())
+            screen = session.screen().text()
+            check("the browser is redrawn", "j/k move" in screen, screen[-200:])
+            check(
+                "the directory is reloaded with the new size",
+                "28B" in screen,
+                screen[-300:],
+            )
+            check("the preview shows the edit", "extra line" in screen, screen[-400:])
+            session.send([*QUIT])
+            check("quits after coming back", session.exits())
+        finally:
+            session.close()
+
+        # A missing editor only reports an error: jk stays up.
+        back_bin = os.path.join(tmp, "backbin")
+        os.makedirs(back_bin)
+        session = Session(
+            binary,
+            cwd=back_fixture,
+            env={"HOME": back_home, "EDITOR": "/nonexistent/editor-xyz", "PATH": back_bin},
+        )
+        try:
+            session.send(["G"])
+            session.send(["\r"], wait=1.0)
+            screen = session.screen().text()
+            check("a missing editor is reported", "no usable editor" in screen, screen[-300:])
+            check("and jk keeps running", session.stays_alive())
+            session.send([*QUIT])
+            check("quits after the missing editor", session.exits())
+        finally:
+            session.close()
+
+        # Openers also come back to jk when the option is on.
+        open_home = os.path.join(tmp, "backopenhome")
+        os.makedirs(open_home)
+        open_marker = os.path.join(tmp, "back-opener-ran")
+        opener = os.path.join(tmp, "back-opener.sh")
+        with open(opener, "w") as handle:
+            handle.write("#!/bin/sh\ntouch %s\nexit 0\n" % open_marker)
+        os.chmod(opener, 0o755)
+        write_config(open_home, "return_after_edit = true\n[openers]\nbin = \"%s\"\n" % opener)
+        session = Session(binary, cwd=back_fixture, env={"HOME": open_home})
+        try:
+            session.send(["g"])  # blob.bin
+            session.send(["\r"], wait=1.0)
+            check("the opener ran", os.path.isfile(open_marker))
+            check("jk comes back after the opener", session.stays_alive())
+            session.send([*QUIT])
+            check("quits after the opener", session.exits())
+        finally:
+            session.close()
+
+        # A text file picked in the finder comes back to jk too, instead of
+        # leaving the editor in jk's place.
+        pick_back_home = os.path.join(tmp, "backfzfhome")
+        os.makedirs(pick_back_home)
+        write_config(
+            pick_back_home,
+            "return_after_edit = true\nfuzzy_search = true\n",
+        )
+        pick_back_editor = os.path.join(tmp, "back-fzf-editor.sh")
+        pick_back_marker = os.path.join(tmp, "back-fzf-editor-ran")
+        with open(pick_back_editor, "w") as handle:
+            handle.write("#!/bin/sh\ntouch %s\nexit 0\n" % pick_back_marker)
+        os.chmod(pick_back_editor, 0o755)
+        session = Session(
+            binary,
+            cwd=back_fixture,
+            env={
+                **fzf_env,
+                "HOME": pick_back_home,
+                "EDITOR": pick_back_editor,
+                "JK_FAKE_FZF_PICK": "note.txt",
+            },
+        )
+        try:
+            session.send(["f"], wait=1.5)
+            check("the picked file opens in the editor", os.path.isfile(pick_back_marker))
+            check("jk comes back after a picked file", session.stays_alive())
+            screen = session.screen().text()
+            check("the browser is drawn again after the pick", "j/k move" in screen, screen[-200:])
+            session.send([*QUIT])
+            check("quits after the picked file", session.exits())
+        finally:
+            session.close()
+
         print("\n# start-up arguments")
         result = subprocess.run([binary, "--help"], capture_output=True, text=True)
         check("--help prints usage", result.returncode == 0 and "USAGE" in result.stdout)

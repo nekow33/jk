@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 /// How the UI should treat a single entry.
@@ -65,18 +66,148 @@ impl Entry {
 
 /// Extensions that are always previewed as text without sniffing the content.
 const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "markdown", "mdx", "rst", "org", "adoc", "asciidoc", "tex", "log", "csv", "tsv",
-    "json", "jsonc", "json5", "toml", "yaml", "yml", "ini", "cfg", "conf", "config", "properties",
-    "xml", "html", "htm", "css", "scss", "sass", "less", "svg", "js", "jsx", "mjs", "cjs", "ts",
-    "tsx", "vue", "svelte", "astro", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "rs", "go",
-    "py", "pyi", "rb", "php", "java", "kt", "kts", "swift", "m", "mm", "cs", "fs", "fsx", "vb",
-    "lua", "pl", "pm", "tcl", "r", "jl", "dart", "scala", "clj", "cljs", "cljc", "edn", "ex", "exs",
-    "erl", "hrl", "hs", "lhs", "ml", "mli", "elm", "nim", "zig", "v", "sv", "svh", "vhd", "vhdl",
-    "sh", "bash", "zsh", "fish", "ksh", "csh", "ps1", "psm1", "bat", "cmd", "vim", "el", "awk",
-    "sed", "sql", "graphql", "gql", "proto", "thrift", "tf", "tfvars", "hcl", "nix", "containerfile",
-    "make", "mk", "cmake", "ninja", "gradle", "sbt", "bzl", "am", "ac", "in", "diff", "patch",
-    "lock", "sum", "desktop", "service", "socket", "timer", "rules", "list", "sources", "asc",
-    "pem", "crt", "pub", "key",
+    "txt",
+    "md",
+    "markdown",
+    "mdx",
+    "rst",
+    "org",
+    "adoc",
+    "asciidoc",
+    "tex",
+    "log",
+    "csv",
+    "tsv",
+    "json",
+    "jsonc",
+    "json5",
+    "toml",
+    "yaml",
+    "yml",
+    "ini",
+    "cfg",
+    "conf",
+    "config",
+    "properties",
+    "xml",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "svg",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "vue",
+    "svelte",
+    "astro",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hpp",
+    "hh",
+    "hxx",
+    "rs",
+    "go",
+    "py",
+    "pyi",
+    "rb",
+    "php",
+    "java",
+    "kt",
+    "kts",
+    "swift",
+    "m",
+    "mm",
+    "cs",
+    "fs",
+    "fsx",
+    "vb",
+    "lua",
+    "pl",
+    "pm",
+    "tcl",
+    "r",
+    "jl",
+    "dart",
+    "scala",
+    "clj",
+    "cljs",
+    "cljc",
+    "edn",
+    "ex",
+    "exs",
+    "erl",
+    "hrl",
+    "hs",
+    "lhs",
+    "ml",
+    "mli",
+    "elm",
+    "nim",
+    "zig",
+    "v",
+    "sv",
+    "svh",
+    "vhd",
+    "vhdl",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ksh",
+    "csh",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "vim",
+    "el",
+    "awk",
+    "sed",
+    "sql",
+    "graphql",
+    "gql",
+    "proto",
+    "thrift",
+    "tf",
+    "tfvars",
+    "hcl",
+    "nix",
+    "containerfile",
+    "make",
+    "mk",
+    "cmake",
+    "ninja",
+    "gradle",
+    "sbt",
+    "bzl",
+    "am",
+    "ac",
+    "in",
+    "diff",
+    "patch",
+    "lock",
+    "sum",
+    "desktop",
+    "service",
+    "socket",
+    "timer",
+    "rules",
+    "list",
+    "sources",
+    "asc",
+    "pem",
+    "crt",
+    "pub",
+    "key",
 ];
 
 /// File names (lowercase) that are always treated as text.
@@ -395,14 +526,17 @@ pub enum Preview {
     /// Contents of the directory under the cursor.
     Dir {
         /// Entries, capped at [`MAX_PREVIEW_ENTRIES`].
-        entries: Vec<Entry>,
+        ///
+        /// Behind an `Rc` so remembering a preview is a pointer copy, not a
+        /// copy of every entry.
+        entries: Rc<Vec<Entry>>,
         /// Total number of entries in that directory.
         total: usize,
     },
     /// Beginning of the text file under the cursor.
     Text {
-        /// Sanitized lines.
-        lines: Vec<String>,
+        /// Sanitized lines, shared for the same reason.
+        lines: Rc<Vec<String>>,
         /// Whether the file had more content than shown.
         truncated: bool,
     },
@@ -412,11 +546,17 @@ pub enum Preview {
 pub fn preview_for(entry: &Entry, show_hidden: bool) -> Preview {
     match entry.kind {
         Kind::Dir => match read_dir_limited(&entry.path, show_hidden, MAX_PREVIEW_ENTRIES) {
-            Ok((entries, total)) => Preview::Dir { entries, total },
+            Ok((entries, total)) => Preview::Dir {
+                entries: Rc::new(entries),
+                total,
+            },
             Err(_) => Preview::None,
         },
         Kind::Text => match read_text_lines(&entry.path) {
-            Ok((lines, truncated)) => Preview::Text { lines, truncated },
+            Ok((lines, truncated)) => Preview::Text {
+                lines: Rc::new(lines),
+                truncated,
+            },
             Err(_) => Preview::None,
         },
         Kind::Binary => Preview::None,
@@ -448,13 +588,7 @@ pub fn walk(root: &Path, show_hidden: bool) -> Vec<String> {
 /// returns `false`, so a huge tree can be streamed instead of buffered.
 pub fn walk_each(root: &Path, show_hidden: bool, mut sink: impl FnMut(String) -> bool) {
     let mut visited = HashSet::new();
-    walk_into(
-        root,
-        Path::new(""),
-        show_hidden,
-        &mut visited,
-        &mut sink,
-    );
+    walk_into(root, Path::new(""), show_hidden, &mut visited, &mut sink);
 }
 
 /// Depth-first walk of one directory; returns `false` when the sink says stop.
@@ -476,11 +610,7 @@ fn walk_into(
     for (name, is_dir, symlink) in names {
         let relative = prefix.join(name);
         let text = relative.to_string_lossy().into_owned();
-        if !sink(if is_dir {
-            format!("{text}/")
-        } else {
-            text
-        }) {
+        if !sink(if is_dir { format!("{text}/") } else { text }) {
             return false;
         }
         if is_dir && !symlink && !walk_into(root, &relative, show_hidden, visited, sink) {
