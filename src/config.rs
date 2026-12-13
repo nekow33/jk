@@ -8,12 +8,16 @@
 //! editor = "/usr/bin/nvim"   # 编辑器，缺省用 $VISUAL / $EDITOR
 //! text_preview = true        # 右列是否预览文本文件
 //! show_hidden = true         # 是否列出点文件（`.` 键只在运行期切换）
+//! fuzzy_search = false       # `f` 是否用 fzf 模糊搜索当前目录
 //! bookmarks = ["/etc", "/root/Documents"]   # 由 O 键写入
 //!
 //! [columns]                  # 三列宽度，必须加起来正好 100
 //! left = 25
 //! middle = 25
 //! right = 50
+//!
+//! [fzf]                      # `f` 的浮层最大高度（屏高百分比）
+//! height = 40
 //!
 //! [openers]                  # 后缀名 → 回车时用来打开它的程序
 //! pdf = "/usr/bin/zathura"
@@ -26,6 +30,9 @@ use serde::Deserialize;
 
 /// Default column widths in percent (left, middle, right).
 pub const DEFAULT_COLUMNS: [u16; 3] = [25, 25, 50];
+
+/// Default maximum height of the `f` overlay, in percent of the screen.
+pub const DEFAULT_FZF_HEIGHT: u16 = 40;
 
 /// Content written by `jk config` when no configuration file exists yet.
 pub const TEMPLATE: &str = r#"# jk configuration, read from ~/.config/jk.toml
@@ -45,6 +52,10 @@ show_hidden = true
 # only an explicit `--cwd-file=PATH` on the command line still writes.
 write_cwd_file = true
 
+# Let `f` search the current directory with fzf (needs fzf on PATH).
+# `/` searches on its own, without fzf and whatever this is set to.
+fuzzy_search = false
+
 # Directories saved with `O` and reachable with `o`.
 bookmarks = []
 
@@ -54,6 +65,12 @@ bookmarks = []
 left = 25
 middle = 25
 right = 50
+
+# How tall the `f` overlay may get, in percent of the screen (1-100). It is a
+# maximum: with few entries the window is smaller, and it shrinks while the
+# filter narrows the list.
+[fzf]
+height = 40
 
 # Programs launched by Enter, keyed by file extension.
 # [openers]
@@ -72,6 +89,10 @@ pub struct Config {
     pub show_hidden: bool,
     /// Whether the directory under the cursor is written to a cwd file on exit.
     pub write_cwd_file: bool,
+    /// Whether `f` may run fzf over the current directory.
+    pub fuzzy_search: bool,
+    /// Maximum height of the `f` overlay, in percent of the screen.
+    pub fzf_height: u16,
     /// Column widths in percent; guaranteed to sum to 100.
     pub columns: [u16; 3],
     /// Directories remembered with `O` and reachable with `o`.
@@ -87,6 +108,8 @@ impl Default for Config {
             text_preview: true,
             show_hidden: true,
             write_cwd_file: true,
+            fuzzy_search: false,
+            fzf_height: DEFAULT_FZF_HEIGHT,
             columns: DEFAULT_COLUMNS,
             bookmarks: Vec::new(),
             openers: BTreeMap::new(),
@@ -154,6 +177,18 @@ pub fn parse(text: &str) -> Loaded {
         }
     };
 
+    let fzf_height = match validate_fzf_height(raw.fzf.height) {
+        Ok(height) => height,
+        Err(message) => {
+            let message = format!("{}: {message}", short_path());
+            note = Some(match note {
+                Some(existing) => format!("{existing} · {message}"),
+                None => message,
+            });
+            DEFAULT_FZF_HEIGHT
+        }
+    };
+
     let editor = raw.editor.and_then(|editor| {
         let editor = editor.trim().to_string();
         (!editor.is_empty()).then_some(editor)
@@ -186,6 +221,8 @@ pub fn parse(text: &str) -> Loaded {
             text_preview: raw.text_preview,
             show_hidden: raw.show_hidden,
             write_cwd_file: raw.write_cwd_file,
+            fuzzy_search: raw.fuzzy_search,
+            fzf_height,
             columns,
             bookmarks,
             openers,
@@ -205,6 +242,17 @@ fn validate_columns(left: u32, middle: u32, right: u32) -> Result<[u16; 3], Stri
         ));
     }
     Ok([left as u16, middle as u16, right as u16])
+}
+
+/// The `f` overlay height is a percentage of the screen, so 0 and anything over
+/// 100 are nonsense; both fall back to the default with a note.
+fn validate_fzf_height(height: u16) -> Result<u16, String> {
+    if !(1..=100).contains(&height) {
+        return Err(format!(
+            "fzf height must be between 1 and 100 but is {height}, using {DEFAULT_FZF_HEIGHT}"
+        ));
+    }
+    Ok(height)
 }
 
 /// Stores the bookmark list in the configuration file.
@@ -291,7 +339,9 @@ struct RawConfig {
     text_preview: bool,
     show_hidden: bool,
     write_cwd_file: bool,
+    fuzzy_search: bool,
     columns: RawColumns,
+    fzf: RawFzf,
     bookmarks: Vec<String>,
     openers: BTreeMap<String, String>,
 }
@@ -303,9 +353,25 @@ impl Default for RawConfig {
             text_preview: true,
             show_hidden: true,
             write_cwd_file: true,
+            fuzzy_search: false,
             columns: RawColumns::default(),
+            fzf: RawFzf::default(),
             bookmarks: Vec::new(),
             openers: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawFzf {
+    height: u16,
+}
+
+impl Default for RawFzf {
+    fn default() -> Self {
+        Self {
+            height: DEFAULT_FZF_HEIGHT,
         }
     }
 }
@@ -436,6 +502,39 @@ mod tests {
     fn the_cwd_file_is_written_unless_disabled() {
         assert!(parse("").config.write_cwd_file, "on by default");
         assert!(!parse("write_cwd_file = false").config.write_cwd_file);
+    }
+
+    #[test]
+    fn fuzzy_search_is_off_unless_enabled() {
+        assert!(!parse("").config.fuzzy_search, "off by default");
+        assert!(!parse("fuzzy_search = false").config.fuzzy_search);
+        assert!(parse("fuzzy_search = true").config.fuzzy_search);
+    }
+
+    #[test]
+    fn the_fzf_height_is_a_percentage_with_a_default() {
+        assert_eq!(parse("").config.fzf_height, DEFAULT_FZF_HEIGHT);
+        let loaded = parse("[fzf]\nheight = 60");
+        assert_eq!(loaded.config.fzf_height, 60);
+        assert!(loaded.note.is_none());
+        assert_eq!(parse("[fzf]\nheight = 100").config.fzf_height, 100);
+    }
+
+    #[test]
+    fn an_impossible_fzf_height_falls_back_with_a_note() {
+        for text in ["[fzf]\nheight = 0", "[fzf]\nheight = 250"] {
+            let loaded = parse(text);
+            assert_eq!(loaded.config.fzf_height, DEFAULT_FZF_HEIGHT, "{text}");
+            let note = loaded.note.expect("expected a note");
+            assert!(note.contains("fzf height"), "{note}");
+        }
+    }
+
+    #[test]
+    fn unknown_fzf_keys_are_reported() {
+        let loaded = parse("[fzf]\nhigth = 40");
+        assert_eq!(loaded.config.fzf_height, DEFAULT_FZF_HEIGHT);
+        assert!(loaded.note.is_some());
     }
 
     #[test]

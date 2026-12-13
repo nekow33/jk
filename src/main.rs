@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod fs;
+mod fzf;
 mod ui;
 
 use std::io::{self, IsTerminal, Write};
@@ -32,6 +33,12 @@ const SHELL_PROFILES: &[&str] = &[".bashrc"];
 
 /// How old a cwd file in the cache directory may get before it is pruned.
 const CWD_CACHE_MAX_AGE: u64 = 24 * 60 * 60;
+
+/// Marker telling the next start that the cache was swept recently.
+const PRUNE_MARKER: &str = ".last-prune";
+
+/// Marker recording that a shell profile already contains the wrapper.
+const WRAPPER_MARKER: &str = ".shell-wrapper";
 
 /// Shell wrapper printed by `jk shell-init`.
 ///
@@ -105,6 +112,13 @@ KEYS:
     g / G                Jump to the first / last entry
     PageDown / PageUp    Move by a page
     Ctrl-d / Ctrl-u      Move by half a page
+    /                    Search the listing by substring while typing; the
+                         cursor jumps to the first match, Enter keeps it, Esc
+                         goes back and a miss is shown next to the input
+    f                    Fuzzy-search this directory and everything below it
+                         with fzf (needs fuzzy_search = true and fzf 0.34+); the
+                         finder sits at the bottom, a picked directory is
+                         entered in place, a picked file is opened
     .                    Toggle hidden files (this run only)
     :                    Type a path and jump there (Tab completes, Enter jumps)
     O                    Bookmark the current directory (written to the config)
@@ -121,12 +135,16 @@ CONFIG (optional, ~/.config/jk.toml, `jk config` creates it):
     text_preview = true        # show text files in the right column
     show_hidden = true         # list dotfiles at startup
     write_cwd_file = true      # write the exit directory to a cwd file
+    fuzzy_search = false       # let `f` run fzf over the current directory
     bookmarks = [\"/etc\", \"~/src\"]  # written by O
 
     [columns]                  # must add up to exactly 100
     left = 25
     middle = 25
     right = 50
+
+    [fzf]                      # how much of the screen the finder may cover
+    height = 40                # in percent (1-100)
 
     [openers]                  # extension -> program used by Enter
     pdf = \"/usr/bin/zathura\"
@@ -233,6 +251,9 @@ fn browse(start: PathBuf, cwd_file: Option<PathBuf>) -> io::Result<ExitCode> {
     let mut stdout = io::stdout();
     match exit {
         Exit::Cancel => {}
+        // The event loop runs fzf itself and keeps browsing, so this never
+        // reaches the hand-over below.
+        Exit::Fzf => {}
         Exit::Path(path) => writeln!(stdout, "{}", path.display())?,
         Exit::Edit(path) => {
             // A successful hand-over replaces this process, so the path below is
@@ -404,10 +425,23 @@ fn new_cwd_cache_file() -> Option<PathBuf> {
 }
 
 /// Drops cwd files nobody collected, so the cache directory cannot grow forever.
+///
+/// The scan is skipped when a marker shows the last one is less than a day old:
+/// there is nothing to gain from walking the cache on every single start.
 fn prune_cwd_cache() {
     let Some(directory) = cwd_cache_dir() else {
         return;
     };
+    let marker = directory.join(PRUNE_MARKER);
+    let recently_pruned = std::fs::metadata(&marker)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < CWD_CACHE_MAX_AGE);
+    if recently_pruned {
+        return;
+    }
+
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return;
     };
@@ -425,6 +459,8 @@ fn prune_cwd_cache() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    // Remember the sweep, so the next start can skip it.
+    let _ = std::fs::write(&marker, b"");
 }
 
 /// Writes the directory jk exits in, when the exit hands a directory over.
@@ -516,13 +552,20 @@ fn ensure_shell_wrapper() -> bool {
     let mut installed = false;
     for name in SHELL_PROFILES {
         let path = home.join(name);
+        // A marker makes the common case free: the profile was checked on an
+        // earlier start and has not changed since.
+        if wrapper_marker_matches(&path) {
+            continue;
+        }
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
         if strip_jk_lines(&existing).1 > 0 {
+            remember_wrapper(&path);
             continue;
         }
         match install_shell_block(&path) {
             Ok(BlockState::Written { backup }) => {
                 installed = true;
+                remember_wrapper(&path);
                 eprintln!(
                     "jk: installed the shell wrapper in {}{}",
                     fs::display_path(&path),
@@ -536,11 +579,55 @@ fn ensure_shell_wrapper() -> bool {
                     fs::display_path(&path)
                 );
             }
-            Ok(BlockState::AlreadyThere) => {}
+            Ok(BlockState::AlreadyThere) => remember_wrapper(&path),
             Err(message) => eprintln!("jk: could not install the shell wrapper: {message}"),
         }
     }
     installed
+}
+
+/// Marker file path inside the cache directory.
+fn wrapper_marker_path() -> Option<PathBuf> {
+    cwd_cache_dir().map(|directory| directory.join(WRAPPER_MARKER))
+}
+
+/// Whether the marker still describes `profile` as having the wrapper.
+fn wrapper_marker_matches(profile: &Path) -> bool {
+    let Some(marker) = wrapper_marker_path() else {
+        return false;
+    };
+    let (Ok(recorded), Ok(meta)) = (std::fs::read_to_string(&marker), std::fs::metadata(profile))
+    else {
+        return false;
+    };
+    let Some(modified) = meta.modified().ok() else {
+        return false;
+    };
+    let stamp = modified
+        .duration_since(UNIX_EPOCH)
+        .map(|age| age.as_nanos())
+        .unwrap_or_default();
+    recorded.trim() == format!("{} {stamp}", meta.len())
+}
+
+/// Records that `profile` now contains the wrapper; edits invalidate it.
+fn remember_wrapper(profile: &Path) {
+    let Some(marker) = wrapper_marker_path() else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(profile) else {
+        return;
+    };
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or_default();
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&marker, format!("{} {stamp}", meta.len()));
 }
 
 /// Reminds the user when the wrapper was installed during this very run.
@@ -912,7 +999,7 @@ fn open_screen() -> Box<dyn Write> {
     }
 }
 
-type Screen = ratatui::Terminal<ratatui::backend::CrosstermBackend<Box<dyn Write>>>;
+pub(crate) type Screen = ratatui::Terminal<ratatui::backend::CrosstermBackend<Box<dyn Write>>>;
 
 /// Leaves raw mode and the alternate screen, and brings the cursor back:
 /// drawing a frame hides it, and leaving the alternate screen does not undo that.
@@ -942,26 +1029,88 @@ fn install_panic_hook() {
     }));
 }
 
-fn event_loop(terminal: &mut Screen, app: &mut App) -> io::Result<Exit> {
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.area();
-            ui::draw(frame.buffer_mut(), area, app);
-        })?;
+/// How long the loop waits for a key before checking the quit prompt.
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Draws the browser; also picks up a terminal that changed size.
+fn draw(terminal: &mut Screen, app: &mut App) -> io::Result<()> {
+    terminal.draw(|frame| {
+        let area = frame.area();
+        ui::draw(frame.buffer_mut(), area, app);
+    })?;
+    Ok(())
+}
+
+fn event_loop(terminal: &mut Screen, app: &mut App) -> io::Result<Exit> {
+    draw(terminal, app)?;
+    loop {
         // Polling instead of blocking lets the "press q again" prompt expire on
-        // its own even when no further key arrives.
-        if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                if let Some(exit) = app.on_key(key) {
-                    return Ok(exit);
+        // its own even when no further key arrives.  Nothing is redrawn unless
+        // something actually happened: an idle browser costs no CPU at all.
+        if event::poll(POLL_INTERVAL)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    match app.on_key(key) {
+                        // fzf is drawn into the frame: the browser stays alive.
+                        Some(Exit::Fzf) => {
+                            if let Some(exit) = fuzzy_pick(terminal, app)? {
+                                return Ok(exit);
+                            }
+                        }
+                        Some(exit) => return Ok(exit),
+                        None => {}
+                    }
+                    persist_bookmarks(app);
+                    draw(terminal, app)?;
                 }
-                persist_bookmarks(app);
+                // Only a resize needs a repaint without a key press.
+                Event::Resize(_, _) => draw(terminal, app)?,
+                _ => {}
             }
-        } else {
-            app.expire_pending_quit();
+        } else if app.expire_pending_quit() {
+            draw(terminal, app)?;
+        }
+    }
+}
+
+/// How many rows the finder may occupy: `percent` of the screen, but always a
+/// usable window (its prompt, its info line and at least one row).
+fn fzf_max_rows(screen_rows: u16, percent: u16) -> u16 {
+    let rows = screen_rows.max(1);
+    let share = ((u32::from(rows) * u32::from(percent)) / 100).clamp(1, u32::from(rows)) as u16;
+    share.max(fzf::MIN_ROWS.min(rows))
+}
+
+/// Runs the embedded fuzzy finder over the current tree and applies the pick.
+///
+/// The finder is drawn into the browser's own frame by `fzf::run`, so the
+/// columns above it stay visible and a shrinking window gives rows back to the
+/// browser. Candidates are streamed in while the tree is walked. A chosen
+/// directory is entered in place, a chosen file is opened like Enter would.
+fn fuzzy_pick(terminal: &mut Screen, app: &mut App) -> io::Result<Option<Exit>> {
+    if find_in_path("fzf").is_none() {
+        app.status = Some("fzf not found: install fzf, or set fuzzy_search = false".to_string());
+        return Ok(None);
+    }
+
+    let (_, screen_rows) = crossterm::terminal::size()?;
+    let rows = fzf_max_rows(screen_rows, app.fzf_height);
+    let cwd = app.cwd.clone();
+    match fzf::run(terminal, app, &cwd, app.show_hidden, rows) {
+        Ok(outcome) => {
+            if outcome.candidates == 0 {
+                app.status = Some("nothing here to search".to_string());
+                return Ok(None);
+            }
+            let Some(selection) = outcome.selection else {
+                return Ok(None);
+            };
+            let picked = selection.strip_suffix('/').unwrap_or(&selection).to_string();
+            Ok(app.pick_from_fzf(&picked))
+        }
+        Err(err) => {
+            app.status = Some(format!("fzf: {err}"));
+            Ok(None)
         }
     }
 }
@@ -1361,5 +1510,19 @@ mod tests {
     fn a_missing_opener_is_reported() {
         let err = launch("/nonexistent/opener-xyz", Path::new("/etc/hostname")).unwrap_err();
         assert!(err.contains("opener not found"), "{err}");
+    }
+
+    #[test]
+    fn the_finder_may_take_forty_percent_of_the_screen() {
+        assert_eq!(fzf_max_rows(30, 40), 12);
+        assert_eq!(fzf_max_rows(25, 40), 10);
+        assert_eq!(fzf_max_rows(24, 40), 9);
+        assert_eq!(fzf_max_rows(30, 60), 18);
+        assert_eq!(fzf_max_rows(30, 100), 30);
+        // Always a usable window, never taller than the screen.
+        assert_eq!(fzf_max_rows(10, 40), 4);
+        assert_eq!(fzf_max_rows(4, 40), 3);
+        assert_eq!(fzf_max_rows(2, 40), 2);
+        assert_eq!(fzf_max_rows(30, 1), 3, "a 1% window is still three rows");
     }
 }

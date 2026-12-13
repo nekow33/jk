@@ -14,6 +14,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -80,6 +81,103 @@ class Capture:
         tail = self.raw[index + len(LEAVE_ALT_SCREEN) :]
         # The pty translates a bare newline into CRLF once raw mode is off.
         return strip_ansi(tail.decode("utf-8", "replace")).replace("\r\n", "\n")
+
+
+class Screen:
+    """Replays what the child wrote into a character grid.
+
+    The capture is a stream of diffs, so a word is not necessarily contiguous in
+    it; replaying the escapes gives the screen as the user sees it.
+    """
+
+    def __init__(self, rows=ROWS, columns=COLUMNS):
+        self.rows = rows
+        self.columns = columns
+        self.reset()
+
+    def reset(self):
+        self.grid = [[" "] * self.columns for _ in range(self.rows)]
+        self.row = 0
+        self.column = 0
+
+    def feed(self, data):
+        text = data.decode("utf-8", "replace")
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if char == "\x1b":
+                if index + 1 < len(text) and text[index + 1] == "[":
+                    end = index + 2
+                    while end < len(text) and not ("@" <= text[end] <= "~"):
+                        end += 1
+                    if end >= len(text):
+                        return
+                    self.csi(text[index + 2 : end], text[end])
+                    index = end + 1
+                    continue
+                if index + 1 < len(text) and text[index + 1] == "]":
+                    end = text.find("\x07", index)
+                    index = len(text) if end < 0 else end + 1
+                    continue
+                index += 2
+                continue
+            if char == "\r":
+                self.column = 0
+            elif char == "\n":
+                self.row += 1
+                if self.row >= self.rows:
+                    self.grid.pop(0)
+                    self.grid.append([" "] * self.columns)
+                    self.row = self.rows - 1
+            elif char == "\b":
+                self.column = max(0, self.column - 1)
+            else:
+                if 0 <= self.row < self.rows and 0 <= self.column < self.columns:
+                    self.grid[self.row][self.column] = char
+                self.column += 1
+            index += 1
+
+    def csi(self, params, final):
+        if params.startswith("?"):
+            return
+        body = "".join(char for char in params if char.isdigit() or char == ";")
+        numbers = [(int(part) if part else 0) for part in body.split(";")] if body else []
+
+        def value(position=0, default=1):
+            number = numbers[position] if len(numbers) > position else default
+            return number if number else default
+
+        if final == "A":
+            self.row = max(0, self.row - value())
+        elif final == "B":
+            self.row = min(self.rows - 1, self.row + value())
+        elif final == "C":
+            self.column = min(self.columns - 1, self.column + value())
+        elif final == "D":
+            self.column = max(0, self.column - value())
+        elif final == "G":
+            self.column = max(0, min(self.columns - 1, value() - 1))
+        elif final == "H":
+            self.row = max(0, min(self.rows - 1, value(0) - 1))
+            self.column = max(0, min(self.columns - 1, value(1) - 1))
+        elif final == "J":
+            mode = numbers[0] if numbers else 0
+            if mode == 2:
+                self.reset()
+            else:
+                for column in range(self.column, self.columns):
+                    self.grid[self.row][column] = " "
+                for row in range(self.row + 1, self.rows):
+                    self.grid[row] = [" "] * self.columns
+        elif final == "K":
+            for column in range(self.column, self.columns):
+                self.grid[self.row][column] = " "
+
+    def lines(self):
+        return ["".join(row).rstrip() for row in self.grid]
+
+    def text(self):
+        return "\n".join(self.lines())
 
 
 class Session:
@@ -181,6 +279,12 @@ class Session:
 
     def text(self):
         return self.capture.text()
+
+    def screen(self):
+        """Everything drawn so far, replayed into a grid."""
+        screen = Screen()
+        screen.feed(self.capture.raw)
+        return screen
 
     def wait_exit(self, timeout=10.0):
         deadline = time.time() + timeout
@@ -1081,10 +1185,11 @@ def main():
 
         print("\n# install.sh (no rust needed)")
         dist_binary = os.path.join(ROOT, "dist", "jk")
-        if os.path.isfile(dist_binary):
+        install_script = os.path.join(ROOT, "install.sh")
+        if os.path.isfile(dist_binary) and os.path.isfile(install_script):
             script_target = os.path.join(tmp, "scriptbin")
             result = subprocess.run(
-                [os.path.join(ROOT, "install.sh"), script_target],
+                [install_script, script_target],
                 capture_output=True,
                 text=True,
                 env={"PATH": "/usr/bin:/bin", "HOME": tmp},
@@ -1107,12 +1212,338 @@ def main():
                 installed_script.returncode == 0 and installed_script.stdout.startswith("jk "),
             )
         else:
-            print("  SKIP  dist/jk is not built (run scripts/build-static.sh)")
+            print("  SKIP  install.sh or dist/jk is missing (run scripts/build-static.sh)")
+
+        print("\n# substring search")
+        session = Session(binary, cwd=fixture)
+        try:
+            check(
+                "the first entry starts highlighted",
+                "alpha · dir" in session.screen().text(),
+            )
+            session.send(["/"])
+            session.send(["bet"])
+            check("the search line shows the typed text", "/bet" in session.screen().text())
+            session.send(["\r"])
+            screen = session.screen().text()
+            check("Enter keeps the match", "beta · dir" in screen, screen[-200:])
+            check("and the key hints come back", "j/k move" in screen, screen[-200:])
+            session.send([*QUIT])
+            check("the browser is still usable afterwards", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=fixture)
+        try:
+            session.send(["/"])
+            session.send(["bet"])
+            session.send(["\x1b"])
+            screen = session.screen().text()
+            check(
+                "Esc returns to where the search started",
+                "alpha · dir" in screen,
+                screen[-200:],
+            )
+            check("and the match is not kept", "beta · dir" not in screen, screen[-200:])
+            session.send([*QUIT])
+            check("quits after a search", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=fixture)
+        try:
+            session.send(["/"])
+            session.send(["zzz"])
+            screen = session.screen().text()
+            check(
+                "a miss is explained next to the input",
+                "/zzz  no match" in screen,
+                screen[-200:],
+            )
+            session.send(["\r"])
+            screen = session.screen().text()
+            check(
+                "Enter on a miss closes quietly",
+                "no match" not in screen and "j/k move" in screen,
+                screen[-200:],
+            )
+            session.send([*QUIT])
+            check("quits after a miss", session.exits())
+        finally:
+            session.close()
+
+        # The search reads the listing from the top, wherever the cursor was.
+        session = Session(binary, cwd=fixture)
+        try:
+            session.send(["G"])  # last entry
+            session.send(["/"])
+            session.send(["alp"])
+            session.send(["\r"])
+            screen = session.screen().text()
+            check("the search always starts at the first entry", "alpha · dir" in screen, screen[-200:])
+            session.send([*QUIT])
+            check("quits after a search from the bottom", session.exits())
+        finally:
+            session.close()
+
+        # A hit below the first entry is still reached: "/blob" jumps to the
+        # binary, and the second Enter hands its path over like any Enter does.
+        code, capture = run(binary, ["/", "b", "l", "o", "b", "\r", "\r"], cwd=fixture)
+        check(
+            "a match further down the listing is reached",
+            capture.handover() == blob + "\n",
+            repr(capture.handover()),
+        )
+
+        print("\n# lazy file classification")
+        lazy = os.path.join(tmp, "lazy")
+        os.makedirs(lazy)
+        with open(os.path.join(lazy, "a-no-extension"), "w") as handle:
+            handle.write("plain text\n")
+        with open(os.path.join(lazy, "b-blob"), "wb") as handle:
+            handle.write(b"\x00\x01")
+        session = Session(binary, cwd=lazy)
+        try:
+            screen = session.screen().text()
+            check(
+                "an extensionless text file is still previewed",
+                "plain text" in screen,
+                screen[-300:],
+            )
+            session.send(["j"], wait=0.4)
+            screen = session.screen().text()
+            check("a binary file says so", "binary file" in screen, screen[-200:])
+            session.send([*QUIT])
+            check("quits after browsing", session.exits())
+        finally:
+            session.close()
+
+        print("\n# fuzzy search (f + fzf)")
+        fuzzy_home = os.path.join(tmp, "fuzzyhome")
+        os.makedirs(fuzzy_home)
+        write_config(fuzzy_home, "fuzzy_search = true\n")
+
+        # A stand-in for fzf that records what it was handed and answers at once.
+        fakebin = os.path.join(tmp, "fzfbin")
+        os.makedirs(fakebin)
+        fake_fzf = os.path.join(fakebin, "fzf")
+        with open(fake_fzf, "w") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$@" > "$JK_FAKE_FZF_ARGS"\n'
+                'cat > "$JK_FAKE_FZF_CANDIDATES"\n'
+                'printf "%s\\n" "$JK_FAKE_FZF_PICK"\n'
+            )
+        os.chmod(fake_fzf, 0o755)
+        fzf_env = {
+            "HOME": fuzzy_home,
+            "PATH": fakebin + ":/usr/bin:/bin",
+            "JK_FAKE_FZF_ARGS": os.path.join(tmp, "fzf-args"),
+            "JK_FAKE_FZF_CANDIDATES": os.path.join(tmp, "fzf-candidates"),
+        }
+
+        # Without the config entry, f must do nothing at all.
+        session = Session(binary, cwd=fixture)
+        try:
+            before = session.screen().text()
+            session.send(["f"])
+            check(
+                "f is unbound while fuzzy_search is false",
+                session.screen().text() == before,
+                session.screen().text()[-200:],
+            )
+            check("and the browser keeps running", session.stays_alive())
+            session.send([*QUIT])
+            check("quits after an unbound f", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=fixture, env={**fzf_env, "JK_FAKE_FZF_PICK": "beta/"})
+        try:
+            session.send(["f"])
+            session.drain(0.8)
+            screen = session.screen().text()
+            check("f runs fzf and keeps jk alive", session.stays_alive())
+            check(
+                "a picked directory is entered in place",
+                "/beta" in screen and "0 items" in screen,
+                screen[-300:],
+            )
+            check(
+                "entering from fzf hands nothing to the shell",
+                session.capture.handover() == "",
+                repr(session.capture.handover()),
+            )
+            with open(fzf_env["JK_FAKE_FZF_ARGS"]) as handle:
+                fzf_args = handle.read().split()
+            check(
+                "fzf gets a bottom window of at most 40% of the screen",
+                fzf_args[:2] == ["--height", "12"],
+                fzf_args,
+            )
+            check(
+                "fzf is told to keep a stable layout",
+                "default" in fzf_args and "none" in fzf_args,
+                fzf_args,
+            )
+            check("fzf gets the f: prompt", "f:" in fzf_args, fzf_args)
+            check(
+                "fzf gets ctrl-n / ctrl-p for the list",
+                "ctrl-n:down,ctrl-p:up" in fzf_args,
+                fzf_args,
+            )
+            with open(fzf_env["JK_FAKE_FZF_CANDIDATES"]) as handle:
+                candidates = handle.read().split()
+            check(
+                "the whole tree is handed to fzf",
+                candidates
+                == ["alpha/", "alpha/inner.txt", "beta/", "blob.bin", "note.txt"],
+                candidates,
+            )
+            session.send([*QUIT])
+            check("quits after using fzf", session.exits())
+        finally:
+            session.close()
+
+        code, capture = run(
+            binary,
+            ["f"],
+            cwd=fixture,
+            env={**fzf_env, "JK_FAKE_FZF_PICK": "blob.bin"},
+        )
+        check(
+            "a picked file is handed over like Enter",
+            capture.handover() == blob + "\n",
+            repr(capture.handover()),
+        )
+        check("and jk exits", code == 0)
+
+        # `[fzf] height` caps how much of the screen the finder may take.
+        height_home = os.path.join(tmp, "fzfheight")
+        os.makedirs(height_home)
+        write_config(height_home, "fuzzy_search = true\n[fzf]\nheight = 20\n")
+        session = Session(
+            binary,
+            cwd=fixture,
+            env={**fzf_env, "HOME": height_home, "JK_FAKE_FZF_PICK": "beta/"},
+        )
+        try:
+            session.send(["f"])
+            session.drain(0.8)
+            with open(fzf_env["JK_FAKE_FZF_ARGS"]) as handle:
+                fzf_args = handle.read().split()
+            check(
+                "the configured maximum height is used",
+                fzf_args[:2] == ["--height", "6"],
+                fzf_args,
+            )
+            session.send([*QUIT])
+            check("quits after a custom height", session.exits())
+        finally:
+            session.close()
+
+        empty_bin = os.path.join(tmp, "emptybin")
+        os.makedirs(empty_bin)
+        session = Session(binary, cwd=fixture, env={"HOME": fuzzy_home, "PATH": empty_bin})
+        try:
+            session.send(["f"])
+            screen = session.screen().text()
+            check("a missing fzf is reported", "fzf not found" in screen, screen[-200:])
+            check("nothing else happens", session.stays_alive())
+            session.send([*QUIT])
+            check("quits after a missing fzf", session.exits())
+        finally:
+            session.close()
+
+        empty_dir = os.path.join(tmp, "emptydir")
+        os.makedirs(empty_dir)
+        session = Session(binary, cwd=empty_dir, env={**fzf_env})
+        try:
+            session.send(["f"], wait=0.8)
+            screen = session.screen().text()
+            check(
+                "an empty tree says there is nothing to search",
+                "nothing here to search" in screen,
+                screen[-200:],
+            )
+            check("and the browser keeps running", session.stays_alive())
+            session.send([*QUIT])
+            check("quits after searching an empty tree", session.exits())
+        finally:
+            session.close()
+
+        # The real thing, when it is installed: the finder has to sit on the
+        # bottom rows, shrink with the filter, and give the rows back to jk.
+        if shutil.which("fzf"):
+            tall = os.path.join(tmp, "tall")
+            os.makedirs(tall)
+            for number in range(1, 31):
+                with open(os.path.join(tall, "item%02d.txt" % number), "w") as handle:
+                    handle.write("x\n")
+
+            session = Session(binary, cwd=tall, env={"HOME": fuzzy_home})
+            try:
+                session.send(["f"], wait=1.2)
+                lines = session.screen().lines()
+                check("the finder sits on the bottom rows", lines[-1].startswith("f:"), lines[-1])
+                check("jk keeps the rows above it", "┌" in lines[0], lines[0])
+                wide = sum(1 for line in lines if "▌" in line)
+
+                session.send(["item05"], wait=1.0)
+                lines = session.screen().lines()
+                narrow = sum(1 for line in lines if "▌" in line)
+                check(
+                    "the finder shrinks while the filter narrows",
+                    narrow < wide,
+                    f"{wide} -> {narrow}",
+                )
+                check(
+                    "the rows it gives up are jk's again",
+                    "item" in "\n".join(lines[18:28]),
+                    "\n".join(lines[18:28]),
+                )
+                session.send(["\x1b"], wait=0.8)
+                lines = session.screen().lines()
+                check(
+                    "leaving the finder restores the browser",
+                    "j/k move" in lines[-1],
+                    lines[-1],
+                )
+                check("jk is still running", session.stays_alive())
+                session.send([*QUIT])
+                check("quits after the finder", session.exits())
+            finally:
+                session.close()
+
+            session = Session(binary, cwd=fixture, env={"HOME": fuzzy_home})
+            try:
+                session.send(["f"], wait=1.2)
+                session.send(["beta"], wait=0.8)
+                session.send(["\r"], wait=1.2)
+                screen = session.screen().text()
+                check(
+                    "a directory picked in the finder is entered",
+                    "/beta" in screen and "0 items" in screen,
+                    screen[-200:],
+                )
+                check("jk stays alive", session.stays_alive())
+                session.send([*QUIT])
+                check("quits after picking a directory", session.exits())
+            finally:
+                session.close()
+        else:
+            print("  SKIP  fzf is not installed")
 
         print("\n# start-up arguments")
         result = subprocess.run([binary, "--help"], capture_output=True, text=True)
         check("--help prints usage", result.returncode == 0 and "USAGE" in result.stdout)
         check("--help documents the install target", "/usr/local/bin" in result.stdout)
+        check(
+            "--help documents the substring search",
+            "Search the listing by substring" in result.stdout,
+        )
+        check("--help documents fuzzy search", "fuzzy_search" in result.stdout)
+        check("--help documents the finder height", "[fzf]" in result.stdout)
         check("--help documents jk config", "jk config" in result.stdout)
         result = subprocess.run([binary, "--version"], capture_output=True, text=True)
         check("--version prints a version", result.returncode == 0 and result.stdout.startswith("jk "))

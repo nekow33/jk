@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -29,6 +29,9 @@ pub enum Exit {
         /// Program from the `[openers]` table.
         program: String,
     },
+    /// Search the current listing with fzf (`f`). The event loop runs fzf and
+    /// keeps the browser alive, so this value never leaves `run_tui`.
+    Fzf,
 }
 
 /// The bookmark list overlay.
@@ -83,6 +86,48 @@ impl Prompt {
     }
 }
 
+/// The substring search opened with `/`.
+///
+/// Every keystroke moves the cursor to the first entry whose name contains the
+/// text, so `origin` is where Esc puts it back.
+#[derive(Debug, Clone, Default)]
+pub struct Search {
+    /// Text typed so far.
+    pub input: String,
+    /// Cursor position when `/` was pressed.
+    pub origin: usize,
+    /// Reported while nothing in the listing matches the input.
+    pub error: Option<String>,
+}
+
+/// How many previews are remembered, so moving back and forth stays cheap.
+const PREVIEW_CACHE: usize = 8;
+
+/// One remembered preview: the entry it was built for, plus the preview.
+#[derive(Debug, Clone)]
+struct CachedPreview {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    preview: Preview,
+}
+
+impl CachedPreview {
+    fn new(entry: &Entry, preview: Preview) -> Self {
+        Self {
+            path: entry.path.clone(),
+            size: entry.size,
+            modified: entry.modified,
+            preview,
+        }
+    }
+
+    /// Whether this cache entry still describes `entry`.
+    fn matches(&self, entry: &Entry) -> bool {
+        self.path == entry.path && self.size == entry.size && self.modified == entry.modified
+    }
+}
+
 /// The whole browsing state: where we are, what is selected, what is previewed.
 pub struct App {
     /// Current directory (always canonical).
@@ -109,6 +154,10 @@ pub struct App {
     pub viewport_rows: usize,
     /// Whether text files get a content preview (from the configuration).
     pub text_preview: bool,
+    /// Whether `f` may run fzf (from the configuration).
+    pub fuzzy_search: bool,
+    /// How tall the `f` overlay may get, in percent of the screen.
+    pub fzf_height: u16,
     /// Column widths in percent (from the configuration).
     pub columns: [u16; 3],
     /// Directories saved with `O`, reachable with `o`.
@@ -121,6 +170,10 @@ pub struct App {
     pub picker: Option<Picker>,
     /// Path prompt opened with `:`, if any.
     pub prompt: Option<Prompt>,
+    /// Substring search opened with `/`, if any.
+    pub search: Option<Search>,
+    /// Recently built previews, most recent first.
+    preview_cache: Vec<CachedPreview>,
     /// Last selected name per directory, so `h` / `l` remember the cursor.
     history: HashMap<PathBuf, String>,
     /// First half of a quit request, if one is waiting for confirmation.
@@ -160,12 +213,16 @@ impl App {
             status: None,
             viewport_rows: 10,
             text_preview: config.text_preview,
+            fuzzy_search: config.fuzzy_search,
+            fzf_height: config.fzf_height,
             columns: config.columns,
             bookmarks: config.bookmarks.clone(),
             openers: config.openers.clone(),
             bookmarks_dirty: false,
             picker: None,
             prompt: None,
+            search: None,
+            preview_cache: Vec::new(),
             history: HashMap::new(),
             pending_quit: None,
         };
@@ -184,8 +241,33 @@ impl App {
         self.entries.get(self.cursor)
     }
 
+    /// Classifies the entries the middle column is about to show.
+    ///
+    /// Listings only guess whether a file is text; the real answer is needed for
+    /// colours, sizes shown in the status bar and previews. Doing that here, for
+    /// the visible window only, keeps huge directories cheap to browse.
+    pub fn classify_entries(&mut self, start: usize, height: usize) {
+        let end = (start + height).min(self.entries.len());
+        for index in start..end {
+            classify_entry(&mut self.entries, index);
+        }
+    }
+
+    /// Classifies the parent entries the left column is about to show.
+    pub fn classify_parent(&mut self, start: usize, height: usize) {
+        let end = (start + height).min(self.parent_entries.len());
+        for index in start..end {
+            classify_entry(&mut self.parent_entries, index);
+        }
+    }
+
     /// Handles one key press, returning an exit request when the key ends the session.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        if self.search.is_some() {
+            self.on_search_key(key);
+            return None;
+        }
+
         if self.prompt.is_some() {
             self.on_prompt_key(key);
             return None;
@@ -239,6 +321,13 @@ impl App {
                 self.move_by(-(step as isize));
             }
             KeyCode::Char('.') => self.toggle_hidden(),
+            KeyCode::Char('/') => self.open_search(),
+            // The fuzzy finder is opt-in; without it `f` is simply not bound.
+            KeyCode::Char('f') => {
+                if self.fuzzy_search {
+                    return Some(Exit::Fzf);
+                }
+            }
             KeyCode::Char(':') => self.open_prompt(),
             KeyCode::Char('O') => self.bookmark_current(),
             KeyCode::Char('o') => self.open_picker(),
@@ -493,6 +582,100 @@ impl App {
         }
     }
 
+    /// `/`: search the current directory by substring while typing.
+    fn open_search(&mut self) {
+        self.search = Some(Search {
+            input: String::new(),
+            origin: self.cursor,
+            error: None,
+        });
+    }
+
+    /// Keys handled while the `/` search is open.
+    ///
+    /// The cursor follows the match as the text changes, so Enter only has to
+    /// close the prompt; Esc puts the cursor back where the search started.
+    fn on_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.close_search(true),
+            KeyCode::Char('c') if ctrl => self.close_search(true),
+            KeyCode::Enter => self.close_search(false),
+            KeyCode::Backspace => {
+                if let Some(search) = self.search.as_mut() {
+                    search.input.pop();
+                }
+                self.refresh_search();
+            }
+            KeyCode::Char('u') if ctrl => {
+                if let Some(search) = self.search.as_mut() {
+                    search.input.clear();
+                }
+                self.refresh_search();
+            }
+            KeyCode::Char(ch) if !ctrl => {
+                if let Some(search) = self.search.as_mut() {
+                    search.input.push(ch);
+                }
+                self.refresh_search();
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves the cursor to the first entry containing the search text.
+    ///
+    /// Matching always starts at the top of the listing, so the hit does not
+    /// depend on where the cursor happened to be. A miss leaves the cursor
+    /// alone and says so in the prompt line.
+    fn refresh_search(&mut self) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let origin = search.origin;
+        let typed = search.input.clone();
+        if typed.is_empty() {
+            self.cursor = origin;
+            self.settle();
+            if let Some(search) = self.search.as_mut() {
+                search.error = None;
+            }
+            return;
+        }
+
+        let needle = typed.to_lowercase();
+        let found = self
+            .entries
+            .iter()
+            .position(|entry| entry.name.to_lowercase().contains(&needle));
+
+        match found {
+            Some(index) => {
+                self.cursor = index;
+                self.settle();
+                if let Some(search) = self.search.as_mut() {
+                    search.error = None;
+                }
+            }
+            None => {
+                if let Some(search) = self.search.as_mut() {
+                    search.error = Some("no match".to_string());
+                }
+            }
+        }
+    }
+
+    /// Closes the search; `restore` puts the cursor back where it was.
+    fn close_search(&mut self, restore: bool) {
+        let Some(search) = self.search.take() else {
+            return;
+        };
+        if restore {
+            self.cursor = search.origin;
+            self.settle();
+        }
+    }
+
     /// `O`: remember the current directory.
     fn bookmark_current(&mut self) {        let path = self.cwd.clone();
         if self
@@ -551,6 +734,17 @@ impl App {
             self.status = Some("nothing to open".into());
             return None;
         };
+        self.activate_entry(entry)
+    }
+
+    /// The part of Enter that also works on entries that are not listed, such
+    /// as a file picked from a subdirectory in the fuzzy finder.
+    fn activate_entry(&mut self, mut entry: Entry) -> Option<Exit> {
+        // Opening is the one moment the guessed kind has to be right.
+        if !entry.sniffed {
+            entry.kind = fs::classify(&entry.path);
+            entry.sniffed = true;
+        }
         let path = canonical(&entry.path);
         if entry.kind == fs::Kind::Dir {
             return Some(Exit::Path(path));
@@ -564,6 +758,26 @@ impl App {
             fs::Kind::Text => Some(Exit::Edit(path)),
             fs::Kind::Binary => Some(Exit::Path(path)),
         }
+    }
+
+    /// Applies the entry chosen in fzf: a directory is entered right here, a
+    /// file is opened exactly as Enter would open it.
+    ///
+    /// The pick is a path relative to the current directory, so choices from
+    /// the recursive listing work just like the entries of this one.
+    pub fn pick_from_fzf(&mut self, relative: &str) -> Option<Exit> {
+        let path = self.cwd.join(relative);
+        if path.is_dir() {
+            self.cwd = canonical(&path);
+            self.reload();
+            self.settle();
+            return None;
+        }
+        if !path.exists() {
+            self.status = Some(format!("no longer here: {relative}"));
+            return None;
+        }
+        self.activate_entry(fs::entry_from_path(&path))
     }
 
     /// Program configured for this file's extension, if any.
@@ -620,14 +834,44 @@ impl App {
     }
 
     /// Rebuilds the right-hand preview for the current selection.
+    ///
+    /// The selected entry is classified first (the listing only guesses), and
+    /// recently built previews are remembered, so moving the cursor back and
+    /// forth over the same entries does not read them again.
     fn refresh_preview(&mut self) {
-        self.preview = match self.selected() {
-            // Text previews can be turned off; classification is unaffected, so
-            // Enter still opens the editor.
-            Some(entry) if entry.kind == fs::Kind::Text && !self.text_preview => Preview::None,
-            Some(entry) => fs::preview_for(entry, self.show_hidden),
-            None => Preview::None,
+        let Some(index) = self.selected_index() else {
+            self.preview = Preview::None;
+            return;
         };
+        classify_entry(&mut self.entries, index);
+        let entry = self.entries[index].clone();
+        // Text previews can be turned off; classification is unaffected, so
+        // Enter still opens the editor.
+        if entry.kind == fs::Kind::Text && !self.text_preview {
+            self.preview = Preview::None;
+            return;
+        }
+
+        if let Some(position) = self
+            .preview_cache
+            .iter()
+            .position(|cached| cached.matches(&entry))
+        {
+            let cached = self.preview_cache.remove(position);
+            self.preview = cached.preview.clone();
+            self.preview_cache.insert(0, cached);
+            return;
+        }
+
+        let preview = fs::preview_for(&entry, self.show_hidden);
+        self.preview = preview.clone();
+        self.preview_cache.insert(0, CachedPreview::new(&entry, preview));
+        self.preview_cache.truncate(PREVIEW_CACHE);
+    }
+
+    /// Index of the highlighted entry, when the listing is not empty.
+    fn selected_index(&self) -> Option<usize> {
+        (!self.entries.is_empty()).then(|| self.cursor.min(self.entries.len() - 1))
     }
 
     /// Keeps the cursor inside the listing and the scroll offset visible.
@@ -753,12 +997,22 @@ impl App {
     }
 }
 
+/// Refines one entry's guessed kind by looking at the file, once.
+fn classify_entry(entries: &mut [Entry], index: usize) {
+    let Some(entry) = entries.get_mut(index) else {
+        return;
+    };
+    if entry.sniffed {
+        return;
+    }
+    entry.kind = fs::classify(&entry.path);
+    entry.sniffed = true;
+}
+
 /// Canonicalizes when possible, falling back to the path as given.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Name of a quit key, or `None` for every other key.
+}/// Name of a quit key, or `None` for every other key.
 fn quit_label(key: &KeyEvent) -> Option<&'static str> {
     match key.code {
         KeyCode::Esc => Some("Esc"),
@@ -1463,6 +1717,227 @@ mod tests {
             app.prompt.as_ref().unwrap().hint.is_none(),
             "typing resets the completion hints"
         );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slash_searches_while_typing() {
+        let dir = scratch_dir("search");
+        // Sorted listing: alpha/, beta/, note.txt.
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('/')));
+        assert!(app.search.is_some(), "/ opens the search line");
+
+        type_text(&mut app, "bet");
+        assert_eq!(app.cursor, 1, "beta is found without pressing Enter");
+        assert!(app.search.is_some(), "the search line stays open");
+
+        type_text(&mut app, "a");
+        assert_eq!(app.cursor, 1, "the match is refined as more is typed");
+        assert_eq!(app.search.as_ref().unwrap().input, "beta");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_ignores_case() {
+        let dir = scratch_dir("search-case");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(0);
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "NOTE");
+        assert_eq!(
+            app.selected().map(|entry| entry.name.as_str()),
+            Some("note.txt")
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_always_starts_at_the_first_entry() {
+        let dir = scratch_dir("search-first");
+        // "a" is in alpha/ and beta/; the highlighted entry does not matter.
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "a");
+        assert_eq!(app.cursor, 0, "the first match wins");
+
+        app.on_key(key(KeyCode::Esc));
+        app.goto(1);
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "a");
+        assert_eq!(app.cursor, 0, "same answer from a different cursor");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_returns_to_where_the_search_started() {
+        let dir = scratch_dir("search-esc");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "alp");
+        assert_eq!(app.cursor, 0);
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.search.is_none());
+        assert_eq!(app.cursor, 2, "the cursor goes back");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enter_keeps_the_match() {
+        let dir = scratch_dir("search-enter");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(0);
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "note");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.search.is_none());
+        assert_eq!(
+            app.selected().map(|entry| entry.name.as_str()),
+            Some("note.txt")
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_without_matches_says_so_and_stays_open() {
+        let dir = scratch_dir("search-miss");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(1);
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "zzz");
+        let search = app.search.as_ref().expect("the prompt stays open");
+        assert_eq!(search.error.as_deref(), Some("no match"));
+        assert_eq!(app.cursor, 1, "the cursor does not move");
+
+        // Fixing the text finds something again.
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut app, "alp");
+        assert!(app.search.as_ref().unwrap().error.is_none());
+        assert_eq!(app.cursor, 0);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emptying_the_search_returns_to_the_origin() {
+        let dir = scratch_dir("search-empty");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "alp");
+        assert_eq!(app.cursor, 0);
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Backspace));
+        }
+        assert_eq!(app.cursor, 2, "an empty search is where we started");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q_inside_the_search_is_typed_not_quit() {
+        let dir = scratch_dir("search-q");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "q");
+        assert!(app.search.is_some(), "q does not start a quit");
+        assert_eq!(app.search.as_ref().unwrap().input, "q");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f_is_only_bound_when_fuzzy_search_is_enabled() {
+        let dir = scratch_dir("fuzzy-key");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        assert_eq!(app.on_key(key(KeyCode::Char('f'))), None, "off by default");
+        assert!(app.search.is_none());
+        assert_eq!(app.cursor, 0, "nothing moves");
+
+        let enabled = Config {
+            fuzzy_search: true,
+            ..Config::default()
+        };
+        let mut app = App::new(&dir, &enabled).unwrap();
+        assert_eq!(app.on_key(key(KeyCode::Char('f'))), Some(Exit::Fzf));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('f'))),
+            Some(Exit::Fzf),
+            "every press asks for the finder again"
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_from_fzf_enters_a_directory_without_leaving() {
+        let dir = scratch_dir("fuzzy-dir");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        assert_eq!(app.pick_from_fzf("alpha"), None, "directories stay in jk");
+        assert_eq!(app.cwd, canonical(&dir.join("alpha")));
+        assert!(app.entries.is_empty());
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_from_fzf_opens_a_text_file() {
+        let dir = scratch_dir("fuzzy-text");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        match app.pick_from_fzf("note.txt") {
+            Some(Exit::Edit(path)) => assert!(path.ends_with("note.txt")),
+            other => panic!("expected an edit, got {other:?}"),
+        }
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_from_fzf_hands_over_other_files() {
+        let dir = scratch_dir("fuzzy-binary");
+        stdfs::write(dir.join("blob.bin"), b"\x00\x01").unwrap();
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        match app.pick_from_fzf("blob.bin") {
+            Some(Exit::Path(path)) => assert!(path.ends_with("blob.bin")),
+            other => panic!("expected a path, got {other:?}"),
+        }
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_that_vanished_is_reported() {
+        let dir = scratch_dir("fuzzy-gone");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        assert_eq!(app.pick_from_fzf("gone.txt"), None);
+        assert!(
+            app.status.as_deref().unwrap_or("").contains("no longer here"),
+            "{:?}",
+            app.status
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nested_choice_jumps_straight_to_that_directory() {
+        let dir = scratch_dir("fuzzy-nested-dir");
+        stdfs::create_dir_all(dir.join("alpha").join("inner")).unwrap();
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        assert_eq!(app.pick_from_fzf("alpha/inner"), None);
+        assert_eq!(app.cwd, canonical(&dir.join("alpha").join("inner")));
+        assert!(app.entries.is_empty());
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nested_file_choice_is_opened_like_enter() {
+        let dir = scratch_dir("fuzzy-nested-file");
+        stdfs::create_dir_all(dir.join("alpha")).unwrap();
+        stdfs::write(dir.join("alpha").join("deep.txt"), b"hello\n").unwrap();
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        match app.pick_from_fzf("alpha/deep.txt") {
+            Some(Exit::Edit(path)) => assert!(path.ends_with("deep.txt")),
+            other => panic!("expected an edit, got {other:?}"),
+        }
+        // The browser stays in the same directory; only the file was opened.
+        assert_eq!(app.cwd, canonical(&dir));
         let _ = stdfs::remove_dir_all(&dir);
     }
 }

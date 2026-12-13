@@ -1,22 +1,43 @@
 //! Rendering: three columns plus a status bar, drawn straight into the frame buffer.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Prompt};
+use crate::app::{App, Prompt, Search};
 use crate::fs::{self, Entry, Preview};
+use crate::fzf::View;
 
 /// Width of the line-number gutter used for text previews.
 const GUTTER: usize = 5;
 
+/// Width of a prompt marker such as `:` or `/`.
+const MARKER_WIDTH: usize = 1;
+
+/// Spaces between the typed text and an inline notice such as `no match`.
+const NOTICE_GAP: usize = 2;
+
 /// Draws the whole interface into `buf`.
 pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
+    let _ = draw_with(buf, area, app, None);
+}
+
+/// [`draw`] plus an optional fuzzy-finder region over the bottom rows.
+///
+/// Returns the cursor position the finder asked for, if it wants one: the
+/// finder is just another thing drawn into the frame, so the browser above it
+/// stays on screen and comes back as soon as the region shrinks.
+pub fn draw_with(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &mut App,
+    fzf: Option<&View>,
+) -> Option<Position> {
     if area.width == 0 || area.height == 0 {
-        return;
+        return None;
     }
     let [main, status] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
@@ -48,10 +69,50 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
     if app.picker.is_some() {
         draw_picker(buf, main, app);
     }
+    fzf.and_then(|view| draw_fzf(buf, area, view))
+}
+
+/// Paints the bottom rows of the fuzzy finder's own screen over the frame.
+///
+/// Only the rows the finder currently needs are taken, so everything above is
+/// whatever the browser drew there.
+fn draw_fzf(buf: &mut Buffer, area: Rect, view: &View) -> Option<Position> {
+    let grid = view.grid;
+    let visible = view.visible_rows.min(grid.rows()).min(area.height);
+    if visible == 0 {
+        return None;
+    }
+    let top = area.y + area.height - visible;
+    let first = grid.rows() - visible;
+    let width = area.width.min(grid.cols());
+    for row in 0..visible {
+        let y = top + row;
+        for col in 0..width {
+            let cell = grid.cell(col, first + row);
+            let target = &mut buf[(area.x + col, y)];
+            match cell.glyph {
+                crate::fzf::Glyph::Char(ch) => {
+                    target.set_char(ch);
+                    target.set_style(cell.style);
+                }
+                crate::fzf::Glyph::WideTail => {
+                    target.set_symbol("");
+                    target.set_style(cell.style);
+                }
+            }
+        }
+    }
+    view.cursor.and_then(|(col, row)| {
+        if row >= first && row < grid.rows() && col < width {
+            Some(Position::new(area.x + col, top + (row - first)))
+        } else {
+            None
+        }
+    })
 }
 
 /// Left column: the directory above, with the current directory highlighted.
-fn draw_parent(buf: &mut Buffer, area: Rect, app: &App) {
+fn draw_parent(buf: &mut Buffer, area: Rect, app: &mut App) {
     let title = match app.cwd.parent() {
         Some(parent) => fs::display_path(parent),
         None => "/".to_string(),
@@ -59,13 +120,12 @@ fn draw_parent(buf: &mut Buffer, area: Rect, app: &App) {
     let title = truncate_left(&title, area.width.saturating_sub(2) as usize);
     let inner = render_block(buf, area, title, None);
     let width = inner.width as usize;
-    let rows: Vec<Row> = app
-        .parent_entries
-        .iter()
-        .map(|entry| entry_row(entry, width))
-        .collect();
-    let offset = centered_offset(app.parent_index, rows.len(), inner.height as usize);
-    render_rows(buf, inner, &rows, app.parent_index, offset);
+    let total = app.parent_entries.len();
+    let offset = centered_offset(app.parent_index, total, inner.height as usize);
+    app.classify_parent(offset, inner.height as usize);
+    render_rows(buf, inner, offset, total, app.parent_index, |index| {
+        entry_row(&app.parent_entries[index], width)
+    });
 }
 
 /// Middle column: the current directory and its cursor.
@@ -77,13 +137,14 @@ fn draw_current(buf: &mut Buffer, area: Rect, app: &mut App) {
     app.viewport_rows = inner.height as usize;
 
     let width = inner.width as usize;
-    let rows: Vec<Row> = app
-        .entries
-        .iter()
-        .map(|entry| entry_row(entry, width))
-        .collect();
-    let selected = if rows.is_empty() { None } else { Some(app.cursor) };
-    render_rows(buf, inner, &rows, selected, app.offset);
+    let total = app.entries.len();
+    // Only the visible window is classified and built: a directory with a
+    // hundred thousand entries costs the same as one with ten.
+    app.classify_entries(app.offset, inner.height as usize);
+    let selected = if total == 0 { None } else { Some(app.cursor) };
+    render_rows(buf, inner, app.offset, total, selected, |index| {
+        entry_row(&app.entries[index], width)
+    });
 }
 
 /// Right column: the next level down, a text preview, or nothing.
@@ -97,58 +158,49 @@ fn draw_preview(buf: &mut Buffer, area: Rect, app: &App) {
     let title = truncate(&fs::sanitize_line(&title), area.width.saturating_sub(2) as usize);
     let width = area.width.saturating_sub(2) as usize;
 
-    let (rows, bottom) = match &app.preview {
+    let bottom = match &app.preview {
         Preview::Dir { entries, total } => {
-            let rows: Vec<Row> = entries
-                .iter()
-                .map(|entry| entry_row(entry, width))
-                .collect();
-            let bottom = if *total > entries.len() {
-                format!(
+            if *total > entries.len() {
+                Some(format!(
                     "{} (+{} more)",
                     count_label(*total, "entry", "entries"),
                     total - entries.len()
-                )
+                ))
             } else {
-                count_label(*total, "entry", "entries")
-            };
-            (rows, Some(bottom))
+                Some(count_label(*total, "entry", "entries"))
+            }
         }
-        Preview::Text { lines, truncated } => {
-            let rows: Vec<Row> = lines
-                .iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    Row::parts(vec![
-                        (
-                            format!("{:>width$} ", index + 1, width = GUTTER - 1),
-                            Style::new().fg(Color::DarkGray),
-                        ),
-                        (line.clone(), Style::new().fg(Color::Gray)),
-                    ])
-                })
-                .collect();
-            let bottom = if *truncated {
-                format!("{} (truncated)", count_label(lines.len(), "line", "lines"))
-            } else {
-                count_label(lines.len(), "line", "lines")
-            };
-            (rows, Some(bottom))
-        }
-        Preview::None => {
-            let bottom = match selected {
-                Some(entry) if entry.kind == fs::Kind::Text && !app.text_preview => {
-                    Some("preview disabled".to_string())
-                }
-                Some(entry) if !entry.is_dir() => Some("binary file".to_string()),
-                _ => None,
-            };
-            (Vec::new(), bottom)
-        }
+        Preview::Text { lines, truncated } => Some(if *truncated {
+            format!("{} (truncated)", count_label(lines.len(), "line", "lines"))
+        } else {
+            count_label(lines.len(), "line", "lines")
+        }),
+        Preview::None => match selected {
+            Some(entry) if entry.kind == fs::Kind::Text && !app.text_preview => {
+                Some("preview disabled".to_string())
+            }
+            Some(entry) if !entry.is_dir() => Some("binary file".to_string()),
+            _ => None,
+        },
     };
 
     let inner = render_block(buf, area, title, bottom);
-    render_rows(buf, inner, &rows, None, 0);
+    let total = match &app.preview {
+        Preview::Dir { entries, .. } => entries.len(),
+        Preview::Text { lines, .. } => lines.len(),
+        Preview::None => 0,
+    };
+    render_rows(buf, inner, 0, total, None, |index| match &app.preview {
+        Preview::Dir { entries, .. } => entry_row(&entries[index], width),
+        Preview::Text { lines, .. } => Row::parts(vec![
+            (
+                format!("{:>width$} ", index + 1, width = GUTTER - 1),
+                Style::new().fg(Color::DarkGray),
+            ),
+            (lines[index].clone(), Style::new().fg(Color::Gray)),
+        ]),
+        Preview::None => Row::text(String::new(), Style::new()),
+    });
 }
 
 /// Bottom bar: key hints (or the last message) plus details about the selection.
@@ -156,16 +208,24 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App) {
     let base = Style::new().bg(Color::Indexed(236)).fg(Color::Gray);
     buf.set_style(area, base);
 
+    if let Some(search) = &app.search {
+        draw_search(buf, area, search, base);
+        return;
+    }
+
     if let Some(prompt) = &app.prompt {
         draw_prompt(buf, area, prompt, base);
         return;
     }
 
     const HINTS: &str =
-        "j/k move  h/l up/down  Enter open  . hidden  O bookmark  o bookmarks  : path  g/G first/last  ^d/^u half  PgUp/PgDn  q quit";
+        "j/k move  h/l up/down  Enter open  / search  . hidden  O bookmark  o bookmarks  : path  g/G first/last  ^d/^u half  PgUp/PgDn  q quit";
+    const HINTS_FUZZY: &str =
+        "j/k move  h/l up/down  Enter open  / search  f fzf  . hidden  O bookmark  o bookmarks  : path  g/G first/last  ^d/^u half  PgUp/PgDn  q quit";
+    let hints = if app.fuzzy_search { HINTS_FUZZY } else { HINTS };
     let (left, left_style) = match &app.status {
         Some(message) => (message.clone(), base.fg(Color::Yellow)),
-        None => (HINTS.to_string(), base),
+        None => (hints.to_string(), base),
     };
     let width = area.width as usize;
     let right = truncate(&selection_info(app), width / 2);
@@ -224,35 +284,32 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App) {
     block.render(rect, buf);
 
     let row_width = inner.width as usize;
-    let mut rows: Vec<Row> = Vec::with_capacity(app.bookmarks.len() + 1);
-    // The row that turns `o` into "leave jk in this directory".
-    rows.push(Row::text(
-        truncate(
-            &format!("./  {}", fs::display_path(&app.cwd)),
-            row_width,
-        ),
-        Style::new()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    ));
-    rows.extend(app.bookmarks.iter().map(|bookmark| {
-        Row::text(
-            truncate(
-                &fs::display_path(&fs::expand_home(bookmark)),
-                row_width,
-            ),
-            Style::new().fg(Color::White),
-        )
-    }));
-    let offset = centered_offset(Some(picker.cursor), rows.len(), inner.height as usize);
-    render_rows(buf, inner, &rows, Some(picker.cursor), offset);
+    // Row 0 is the current directory, the bookmarks follow it.
+    let total = app.bookmarks.len() + 1;
+    let offset = centered_offset(Some(picker.cursor), total, inner.height as usize);
+    render_rows(buf, inner, offset, total, Some(picker.cursor), |index| {
+        if index == 0 {
+            Row::text(
+                truncate(&format!("./  {}", fs::display_path(&app.cwd)), row_width),
+                Style::new()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Row::text(
+                truncate(
+                    &fs::display_path(&fs::expand_home(&app.bookmarks[index - 1])),
+                    row_width,
+                ),
+                Style::new().fg(Color::White),
+            )
+        }
+    });
 }
 
 /// The `:` path prompt, drawn in place of the key hints.
 fn draw_prompt(buf: &mut Buffer, area: Rect, prompt: &Prompt, base: Style) {
     let width = area.width as usize;
-    buf.set_stringn(area.x, area.y, ":", 1, base.fg(Color::Yellow));
-
     let (right, right_style) = match (&prompt.error, &prompt.hint) {
         (Some(error), _) => (error.clone(), base.fg(Color::Red)),
         (None, Some(hint)) => (hint.clone(), base.fg(Color::DarkGray)),
@@ -261,24 +318,80 @@ fn draw_prompt(buf: &mut Buffer, area: Rect, prompt: &Prompt, base: Style) {
     let right_width = UnicodeWidthStr::width(right.as_str()).min(width / 2);
     let right = truncate(&right, right_width);
 
-    let available = width.saturating_sub(right_width + 2);
-    let text = truncate_left(&prompt.input, available);
+    let available = width
+        .saturating_sub(right_width + 1)
+        .saturating_sub(MARKER_WIDTH);
+    let _ = draw_input(buf, area, ":", &prompt.input, available, base);
+
+    if right_width > 0 {
+        let x = area.x + (width - right_width) as u16;
+        buf.set_stringn(x, area.y, &right, right_width, right_style);
+    }
+}
+
+/// The `/` search line: the typed text, then `no match` right after it.
+fn draw_search(buf: &mut Buffer, area: Rect, search: &Search, base: Style) {
+    let width = area.width as usize;
+    let notice = search.error.as_deref().unwrap_or("");
+    let notice_width = if notice.is_empty() {
+        0
+    } else {
+        UnicodeWidthStr::width(notice) + NOTICE_GAP
+    };
+    let available = width.saturating_sub(MARKER_WIDTH + notice_width);
+    let (cursor, _) = draw_input(buf, area, "/", &search.input, available, base);
+
+    if notice.is_empty() {
+        return;
+    }
+    let remaining = width.saturating_sub(MARKER_WIDTH + (cursor as usize - area.x as usize - MARKER_WIDTH));
+    if remaining <= NOTICE_GAP {
+        return;
+    }
+    let text = truncate(notice, remaining - NOTICE_GAP);
+    buf.set_stringn(
+        cursor.saturating_add(NOTICE_GAP as u16),
+        area.y,
+        &text,
+        remaining - NOTICE_GAP,
+        base.fg(Color::Red),
+    );
+}
+
+/// Draws the prompt marker and the typed text.
+///
+/// Returns the column right after the text, which is where the block cursor is
+/// drawn and where an inline notice would start.
+fn draw_input(
+    buf: &mut Buffer,
+    area: Rect,
+    marker: &str,
+    input: &str,
+    available: usize,
+    base: Style,
+) -> (u16, usize) {
+    let width = area.width as usize;
+    buf.set_stringn(area.x, area.y, marker, width, base.fg(Color::Yellow));
+
+    let text = truncate_left(input, available);
     let text_width = UnicodeWidthStr::width(text.as_str());
-    buf.set_stringn(area.x + 1, area.y, &text, available, base.fg(Color::White));
+    buf.set_stringn(
+        area.x + MARKER_WIDTH as u16,
+        area.y,
+        &text,
+        available,
+        base.fg(Color::White),
+    );
 
     // Block cursor right after the last typed character.
-    let cursor = area.x + 1 + text_width as u16;
+    let cursor = (area.x + MARKER_WIDTH as u16).saturating_add(text_width as u16);
     if cursor < area.right() {
         buf.set_style(
             Rect::new(cursor, area.y, 1, 1),
             base.add_modifier(Modifier::REVERSED),
         );
     }
-
-    if right_width > 0 {
-        let x = area.x + (width - right_width) as u16;
-        buf.set_stringn(x, area.y, &right, right_width, right_style);
-    }
+    (cursor, text_width)
 }
 
 /// Draws a bordered pane and returns its inner area.
@@ -318,15 +431,33 @@ impl Row {
 }
 
 /// Renders `rows` inside `area`, clipping to the width and honouring the offset.
-fn render_rows(buf: &mut Buffer, area: Rect, rows: &[Row], selected: Option<usize>, offset: usize) {
+/// Renders `area.height` rows starting at `start`, building each on demand.
+///
+/// Rows are produced one at a time, so a listing of a hundred thousand entries
+/// costs exactly the same as a listing of ten: only what fits is ever built.
+fn render_rows<F>(
+    buf: &mut Buffer,
+    area: Rect,
+    start: usize,
+    total: usize,
+    selected: Option<usize>,
+    mut row: F,
+) where
+    F: FnMut(usize) -> Row,
+{
     if area.width == 0 || area.height == 0 {
         return;
     }
     let right_edge = area.x as usize + area.width as usize;
-    for (line, index) in (offset..rows.len()).take(area.height as usize).enumerate() {
+    for line in 0..area.height as usize {
+        let index = start + line;
+        if index >= total {
+            break;
+        }
+        let row = row(index);
         let y = area.y + line as u16;
         let mut x = area.x as usize;
-        for (text, style) in &rows[index].parts {
+        for (text, style) in &row.parts {
             if x >= right_edge {
                 break;
             }
@@ -571,6 +702,7 @@ mod tests {
             name: "a-very-long-file-name.md".into(),
             path: PathBuf::from("x"),
             kind: fs::Kind::Text,
+            sniffed: true,
             symlink: false,
             broken: false,
             executable: false,
@@ -763,6 +895,96 @@ mod tests {
         ));
         let screen = render(&mut app, 100, 10);
         assert!(screen.contains("no such path"), "{screen}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_search_line_replaces_the_hints() {
+        let dir = scratch_dir("search-draw");
+        let mut app = App::new(&dir, &crate::config::Config::default()).unwrap();
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('/'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for ch in "re".chars() {
+            app.on_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        let screen = render(&mut app, 100, 10);
+        assert!(screen.contains("/re"), "{screen}");
+        assert!(!screen.contains("j/k move"), "the hints are replaced");
+        assert!(
+            app.selected().map(|entry| entry.name.as_str()) == Some("readme.txt"),
+            "the cursor follows the search"
+        );
+
+        // A miss is explained next to the typed text.
+        for ch in "zz".chars() {
+            app.on_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        let screen = render(&mut app, 100, 10);
+        assert!(screen.contains("/rezz"), "{screen}");
+        assert!(
+            screen.contains("/rezz  no match"),
+            "the miss is shown right after the text: {screen}"
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hint_bar_mentions_fzf_only_when_enabled() {
+        let dir = scratch_dir("hint-fzf");
+        let mut app = App::new(&dir, &crate::config::Config::default()).unwrap();
+        let screen = render(&mut app, 110, 20);
+        assert!(screen.contains("/ search"), "{screen}");
+        assert!(!screen.contains("f fzf"), "off by default: {screen}");
+
+        let config = crate::config::Config {
+            fuzzy_search: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&dir, &config).unwrap();
+        let screen = render(&mut app, 110, 20);
+        assert!(screen.contains("f fzf"), "{screen}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_finder_region_is_painted_over_the_bottom_rows() {
+        let dir = scratch_dir("fzf-region");
+        let mut app = App::new(&dir, &crate::config::Config::default()).unwrap();
+        let grid = crate::fzf::test_grid(&["stale row", "▌ pick", "  1/20 ──", "f: pick"]);
+        let view = crate::fzf::View {
+            grid: &grid,
+            visible_rows: 3,
+            cursor: Some((5, 3)),
+        };
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buf = Buffer::empty(area);
+        let cursor = draw_with(&mut buf, area, &mut app, Some(&view));
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+
+        assert!(!out.contains("stale row"), "only the bottom rows are taken");
+        assert!(out.contains("▌ pick"), "{out}");
+        assert!(out.contains("1/20"), "{out}");
+        assert!(out.contains("f: pick"), "{out}");
+        assert!(out.starts_with('┌'), "the browser keeps the rows above: {out}");
+        assert_eq!(cursor, Some(Position::new(5, 11)), "cursor is placed");
+
+        // Without a finder nothing is painted and no cursor is requested.
+        let mut buf = Buffer::empty(area);
+        assert_eq!(draw_with(&mut buf, area, &mut app, None), None);
         let _ = stdfs::remove_dir_all(&dir);
     }
 
