@@ -5,6 +5,7 @@ mod app;
 mod config;
 mod fs;
 mod fzf;
+mod ops;
 mod ui;
 
 use std::io::{self, IsTerminal, Write};
@@ -118,11 +119,19 @@ KEYS:
     f                    Fuzzy-search this directory and everything below it
                          with fzf (needs fuzzy_search = true and fzf 0.34+); the
                          finder sits at the bottom, a picked directory is
-                         entered in place, a picked file is opened
+                         entered in place, a picked file is opened, and a file no
+                         editor can open just shows its directory
     .                    Toggle hidden files (this run only)
     :                    Type a path and jump there (Tab completes, Enter jumps)
     O                    Bookmark the current directory (written to the config)
     o                    Pick a bookmark and jump to it (o again: quit here)
+    v                    Select entries: j/k grow the selection, v again for
+                         single-row mode (j/k move, v toggles the row), V returns
+                         to range mode, d delete / c copy (press the same key
+                         again to confirm), any other key leaves selection mode
+    p                    Paste: pd puts back what was deleted, pc copies what was
+                         copied; taken names get a .1, .2, ... suffix and deleted
+                         entries only survive until jk exits
     Enter                Directory: print the path and exit
                          Text file or an [openers] match: replace jk with that
                          program (jk is gone as soon as it starts)
@@ -241,6 +250,10 @@ fn browse(start: PathBuf, cwd_file: Option<PathBuf>) -> io::Result<ExitCode> {
     }
 
     let exit = run_tui(&mut app)?;
+
+    // The delete buffer dies with the session; this also runs before an editor
+    // or opener replaces the process, so deleted entries never linger.
+    app.shutdown();
 
     // Written before the path is printed so a wrapper sees it as soon as jk ends.
     write_cwd_file(&exit, cwd_file.as_deref(), &config);
@@ -409,11 +422,7 @@ fn no_cwd_file(cwd_file: Option<PathBuf>) -> io::Result<()> {
 
 /// Cache directory for cwd files: `$XDG_CACHE_HOME/jk` or `~/.cache/jk`.
 fn cwd_cache_dir() -> Option<PathBuf> {
-    if let Some(directory) = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
-        return Some(PathBuf::from(directory).join("jk"));
-    }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(PathBuf::from(home).join(".cache").join("jk"))
+    ops::cache_dir()
 }
 
 /// A fresh `cwd-<pid>-<nanos>` file inside the cache directory.
@@ -446,7 +455,12 @@ fn prune_cwd_cache() {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("cwd-") {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_cwd = name.starts_with("cwd-");
+        // A crashed session can leave its trash behind; sweep that too.
+        let is_trash = name.starts_with("trash-");
+        if !is_cwd && !is_trash {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -456,7 +470,11 @@ fn prune_cwd_cache() {
             continue;
         };
         if modified.elapsed().is_ok_and(|age| age.as_secs() >= CWD_CACHE_MAX_AGE) {
-            let _ = std::fs::remove_file(entry.path());
+            if is_trash {
+                let _ = ops::remove_tree(&entry.path());
+            } else {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
     // Remember the sweep, so the next start can skip it.
@@ -1067,8 +1085,12 @@ fn event_loop(terminal: &mut Screen, app: &mut App) -> io::Result<Exit> {
                 Event::Resize(_, _) => draw(terminal, app)?,
                 _ => {}
             }
-        } else if app.expire_pending_quit() {
-            draw(terminal, app)?;
+        } else {
+            let quit_expired = app.expire_pending_quit();
+            let confirm_expired = app.expire_selection_confirm();
+            if quit_expired || confirm_expired {
+                draw(terminal, app)?;
+            }
         }
     }
 }

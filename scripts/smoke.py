@@ -1318,6 +1318,144 @@ def main():
         finally:
             session.close()
 
+        print("\n# file management")
+        manage = os.path.join(tmp, "manage")
+        os.makedirs(os.path.join(manage, "sub"))
+        with open(os.path.join(manage, "sub", "inner.txt"), "w") as handle:
+            handle.write("inner\n")
+        for name in ("one.txt", "two.txt", "three.txt"):
+            with open(os.path.join(manage, name), "w") as handle:
+                handle.write(name + "\n")
+
+        session = Session(binary, cwd=manage)
+        try:
+            session.send(["v"])
+            check("v starts a selection", "SELECT 1 item" in session.screen().text())
+            session.send(["j"])
+            session.send(["j"])
+            screen = session.screen().text()
+            check("j grows the selection", "SELECT 3 items" in screen, screen[-200:])
+            session.send(["v"])
+            screen = session.screen().text()
+            check(
+                "a second v switches to single-row mode",
+                "v toggle" in screen and "SELECT 3 items" in screen,
+                screen[-200:],
+            )
+            session.send(["V"])
+            screen = session.screen().text()
+            check(
+                "V goes back to range mode",
+                "j/k extend" in screen and "SELECT 3 items" in screen,
+                screen[-200:],
+            )
+            session.send(["d"])
+            screen = session.screen().text()
+            check("d asks for confirmation", "press d again to confirm" in screen, screen[-200:])
+            session.send(["d"])
+            session.drain(0.4)
+            screen = session.screen().text()
+            check("the delete removes the entries", "one.txt" not in screen, screen[-300:])
+            check("the status reports it", "deleted 3 items" in screen, screen[-300:])
+            check(
+                "the files are gone from disk",
+                not os.path.exists(os.path.join(manage, "one.txt")),
+                os.listdir(manage),
+            )
+            session.send(["p"])
+            screen = session.screen().text()
+            check("p offers both buffers", "paste: d deleted (3)" in screen, screen[-200:])
+            session.send(["d"])
+            session.drain(0.4)
+            screen = session.screen().text()
+            check(
+                "pd puts the entries back",
+                os.path.exists(os.path.join(manage, "one.txt")),
+                os.listdir(manage),
+            )
+            check("the listing shows them again", "one.txt" in screen, screen[-300:])
+            session.send([*QUIT])
+            check("quits after the delete and paste", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=manage)
+        try:
+            session.send(["G"])
+            session.send(["v"])
+            session.send(["c"])
+            session.send(["c"])
+            session.drain(0.4)
+            screen = session.screen().text()
+            check("c reports the copy", "copied 1 item" in screen, screen[-200:])
+            session.send(["p"])
+            screen = session.screen().text()
+            check("p offers the copy buffer", "c copied (1)" in screen, screen[-200:])
+            session.send(["c"])
+            session.drain(0.4)
+            check(
+                "a colliding copy gets a .1 suffix",
+                os.path.exists(os.path.join(manage, "two.txt.1")),
+                os.listdir(manage),
+            )
+            check("the status reports the paste", "pasted 1 item" in session.screen().text())
+            session.send([*QUIT])
+            check("quits after the copy and paste", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=manage)
+        try:
+            session.send(["v"])
+            session.send(["j"])
+            session.send(["q"])
+            check("q only leaves selection mode", session.stays_alive())
+            screen = session.screen().text()
+            check("the normal hints come back", "j/k move" in screen, screen[-200:])
+            session.send([*QUIT])
+            check("then the usual double q quits", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=manage)
+        try:
+            session.send(["v"])
+            session.send(["d"])
+            session.send(["d"])
+            session.drain(0.4)
+            check(
+                "the delete is real from now on",
+                not os.path.exists(os.path.join(manage, "sub")),
+                os.listdir(manage),
+            )
+            session.send([*QUIT])
+            check("quits with a full delete buffer", session.exits())
+        finally:
+            session.close()
+
+        cache = os.path.join(SCRATCH_HOME, ".cache", "jk")
+        leftovers = (
+            [name for name in os.listdir(cache) if name.startswith("trash-")]
+            if os.path.isdir(cache)
+            else []
+        )
+        check("the trash is removed when jk exits", leftovers == [], leftovers)
+
+        session = Session(binary, cwd=manage)
+        try:
+            session.send(["p"])
+            screen = session.screen().text()
+            check("buffers do not survive a restart", "nothing to paste" in screen, screen[-200:])
+            check(
+                "and the deleted entry stays deleted",
+                not os.path.exists(os.path.join(manage, "sub")),
+                os.listdir(manage),
+            )
+            session.send([*QUIT])
+            check("quits after the empty paste", session.exits())
+        finally:
+            session.close()
+
         print("\n# fuzzy search (f + fzf)")
         fuzzy_home = os.path.join(tmp, "fuzzyhome")
         os.makedirs(fuzzy_home)
@@ -1405,18 +1543,69 @@ def main():
         finally:
             session.close()
 
+        # A picked file no editor can open reveals its directory instead of
+        # handing a useless path back to the shell.
+        picks = os.path.join(tmp, "picks")
+        os.makedirs(os.path.join(picks, "sub"))
+        with open(os.path.join(picks, "sub", "deep.bin"), "wb") as handle:
+            handle.write(b"\x00\x01")
+        with open(os.path.join(picks, "blob.bin"), "wb") as handle:
+            handle.write(b"\x00\x01")
+        with open(os.path.join(picks, "text.txt"), "w") as handle:
+            handle.write("hi\n")
+
+        session = Session(binary, cwd=picks, env={**fzf_env, "JK_FAKE_FZF_PICK": "blob.bin"})
+        try:
+            session.send(["f"])
+            session.drain(0.8)
+            screen = session.screen().text()
+            check("a non-text pick keeps jk running", session.stays_alive())
+            check(
+                "a non-text pick shows the file's directory",
+                "not a text file" in screen,
+                screen[-250:],
+            )
+            check("and selects the file", "blob.bin" in screen, screen[-250:])
+            check(
+                "nothing is handed to the shell",
+                session.capture.handover() == "",
+                repr(session.capture.handover()),
+            )
+            session.send([*QUIT])
+            check("quits after a non-text pick", session.exits())
+        finally:
+            session.close()
+
+        session = Session(binary, cwd=picks, env={**fzf_env, "JK_FAKE_FZF_PICK": "sub/deep.bin"})
+        try:
+            session.send(["f"])
+            session.drain(0.8)
+            screen = session.screen().text()
+            check(
+                "a nested non-text pick reveals its directory",
+                "/sub" in screen and "deep.bin" in screen,
+                screen[-300:],
+            )
+            check("jk stays alive there", session.stays_alive())
+            session.send([*QUIT])
+            check("quits after a nested pick", session.exits())
+        finally:
+            session.close()
+
+        # A picked text file still replaces jk with the editor.
+        pick_editor = os.path.join(tmp, "pick-editor.sh")
+        pick_marker = os.path.join(tmp, "pick-editor-ran")
+        with open(pick_editor, "w") as handle:
+            handle.write("#!/bin/sh\ntouch %s\nexit 0\n" % pick_marker)
+        os.chmod(pick_editor, 0o755)
         code, capture = run(
             binary,
             ["f"],
-            cwd=fixture,
-            env={**fzf_env, "JK_FAKE_FZF_PICK": "blob.bin"},
+            cwd=picks,
+            env={**fzf_env, "JK_FAKE_FZF_PICK": "text.txt", "EDITOR": pick_editor},
         )
-        check(
-            "a picked file is handed over like Enter",
-            capture.handover() == blob + "\n",
-            repr(capture.handover()),
-        )
-        check("and jk exits", code == 0)
+        check("a picked text file still opens the editor", os.path.isfile(pick_marker))
+        check("and jk exits with the editor", code == 0)
 
         # `[fzf] height` caps how much of the screen the finder may take.
         height_home = os.path.join(tmp, "fzfheight")

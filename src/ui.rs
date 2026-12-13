@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Prompt, Search};
+use crate::app::{App, Operation, Prompt, Search, SelectStyle, Selection};
 use crate::fs::{self, Entry, Preview};
 use crate::fzf::View;
 
@@ -123,7 +123,7 @@ fn draw_parent(buf: &mut Buffer, area: Rect, app: &mut App) {
     let total = app.parent_entries.len();
     let offset = centered_offset(app.parent_index, total, inner.height as usize);
     app.classify_parent(offset, inner.height as usize);
-    render_rows(buf, inner, offset, total, app.parent_index, |index| {
+    render_rows(buf, inner, offset, total, app.parent_index, |_| false, |index| {
         entry_row(&app.parent_entries[index], width)
     });
 }
@@ -142,7 +142,12 @@ fn draw_current(buf: &mut Buffer, area: Rect, app: &mut App) {
     // hundred thousand entries costs the same as one with ten.
     app.classify_entries(app.offset, inner.height as usize);
     let selected = if total == 0 { None } else { Some(app.cursor) };
-    render_rows(buf, inner, app.offset, total, selected, |index| {
+    let marked = |index| {
+        app.selection
+            .as_ref()
+            .is_some_and(|selection| selection.rows.contains(&index))
+    };
+    render_rows(buf, inner, app.offset, total, selected, marked, |index| {
         entry_row(&app.entries[index], width)
     });
 }
@@ -190,7 +195,7 @@ fn draw_preview(buf: &mut Buffer, area: Rect, app: &App) {
         Preview::Text { lines, .. } => lines.len(),
         Preview::None => 0,
     };
-    render_rows(buf, inner, 0, total, None, |index| match &app.preview {
+    render_rows(buf, inner, 0, total, None, |_| false, |index| match &app.preview {
         Preview::Dir { entries, .. } => entry_row(&entries[index], width),
         Preview::Text { lines, .. } => Row::parts(vec![
             (
@@ -218,16 +223,72 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
 
+    if let Some(selection) = &app.selection {
+        draw_selection_status(buf, area, selection, app, base);
+        return;
+    }
+
     const HINTS: &str =
-        "j/k move  h/l up/down  Enter open  / search  . hidden  O bookmark  o bookmarks  : path  g/G first/last  ^d/^u half  PgUp/PgDn  q quit";
+        "j/k move  h/l up/down  Enter open  v select  p paste  / search  . hidden  O bookmark  o bookmarks  : path  q quit";
     const HINTS_FUZZY: &str =
-        "j/k move  h/l up/down  Enter open  / search  f fzf  . hidden  O bookmark  o bookmarks  : path  g/G first/last  ^d/^u half  PgUp/PgDn  q quit";
+        "j/k move  h/l up/down  Enter open  v select  p paste  / search  f fzf  . hidden  O bookmark  o bookmarks  : path  q quit";
     let hints = if app.fuzzy_search { HINTS_FUZZY } else { HINTS };
     let (left, left_style) = match &app.status {
         Some(message) => (message.clone(), base.fg(Color::Yellow)),
         None => (hints.to_string(), base),
     };
     let width = area.width as usize;
+    let right = truncate(&selection_info(app), width / 2);
+    let right_width = UnicodeWidthStr::width(right.as_str());
+    let left = truncate(&left, width.saturating_sub(right_width + 1));
+    let left_width = UnicodeWidthStr::width(left.as_str());
+    buf.set_stringn(area.x, area.y, &left, width, left_style);
+
+    if right_width > 0 && left_width + right_width < width {
+        let x = area.x + (width - right_width) as u16;
+        buf.set_stringn(x, area.y, &right, right_width, base.fg(Color::DarkGray));
+    }
+}
+
+/// Selection mode gets its own line: how many rows are picked and what the keys
+/// do right now, or the pending delete/copy confirmation.
+fn draw_selection_status(
+    buf: &mut Buffer,
+    area: Rect,
+    selection: &Selection,
+    app: &App,
+    base: Style,
+) {
+    let width = area.width as usize;
+    let (left, left_style) = match selection.confirm {
+        Some((operation, _)) => {
+            let (action, key) = match operation {
+                Operation::Delete => ("delete", "d"),
+                Operation::Copy => ("copy", "c"),
+            };
+            (
+                format!(
+                    "{action} {}? press {key} again to confirm",
+                    count_label(selection.rows.len(), "item", "items")
+                ),
+                base.fg(Color::Red),
+            )
+        }
+        None => {
+            let moving = match selection.style {
+                SelectStyle::Range => "j/k extend · v single mode",
+                SelectStyle::Single => "j/k move · v toggle · V range mode",
+            };
+            (
+                format!(
+                    "SELECT {} · {moving} · d delete · c copy · other keys cancel",
+                    count_label(selection.rows.len(), "item", "items")
+                ),
+                base.fg(Color::Yellow),
+            )
+        }
+    };
+
     let right = truncate(&selection_info(app), width / 2);
     let right_width = UnicodeWidthStr::width(right.as_str());
     let left = truncate(&left, width.saturating_sub(right_width + 1));
@@ -287,7 +348,7 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App) {
     // Row 0 is the current directory, the bookmarks follow it.
     let total = app.bookmarks.len() + 1;
     let offset = centered_offset(Some(picker.cursor), total, inner.height as usize);
-    render_rows(buf, inner, offset, total, Some(picker.cursor), |index| {
+    render_rows(buf, inner, offset, total, Some(picker.cursor), |_| false, |index| {
         if index == 0 {
             Row::text(
                 truncate(&format!("./  {}", fs::display_path(&app.cwd)), row_width),
@@ -435,15 +496,18 @@ impl Row {
 ///
 /// Rows are produced one at a time, so a listing of a hundred thousand entries
 /// costs exactly the same as a listing of ten: only what fits is ever built.
-fn render_rows<F>(
+/// `is_marked` paints the rows picked in selection mode.
+fn render_rows<F, M>(
     buf: &mut Buffer,
     area: Rect,
     start: usize,
     total: usize,
     selected: Option<usize>,
+    is_marked: M,
     mut row: F,
 ) where
     F: FnMut(usize) -> Row,
+    M: Fn(usize) -> bool,
 {
     if area.width == 0 || area.height == 0 {
         return;
@@ -469,6 +533,14 @@ fn render_rows<F>(
             let used = UnicodeWidthStr::width(clipped.as_str());
             buf.set_stringn(x as u16, y, &clipped, remaining, *style);
             x += used;
+        }
+        if is_marked(index) {
+            // Only the background changes, so picked rows keep their colours.
+            for column in area.x..area.right() {
+                let cell = &mut buf[(column, y)];
+                let style = cell.style().bg(Color::Indexed(238));
+                cell.set_style(style);
+            }
         }
         if selected == Some(index) {
             let highlight = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
@@ -985,6 +1057,75 @@ mod tests {
         // Without a finder nothing is painted and no cursor is requested.
         let mut buf = Buffer::empty(area);
         assert_eq!(draw_with(&mut buf, area, &mut app, None), None);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_mode_marks_rows_and_explains_itself() {
+        let dir = scratch_dir("select-draw");
+        let mut app = App::new(&dir, &crate::config::Config::default()).unwrap();
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('v'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('j'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+
+        let area = Rect::new(0, 0, 110, 20);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &mut app);
+        let screen: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("SELECT 2 items"), "{screen}");
+        assert!(screen.contains("j/k extend"), "{screen}");
+        let marked = (0..area.height)
+            .filter(|&y| {
+                (0..area.width).any(|x| buf[(x, y)].style().bg == Some(Color::Indexed(238)))
+            })
+            .count();
+        assert_eq!(marked, 2, "both selected rows are marked");
+
+        // The delete confirmation replaces the hint line.
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let screen = render(&mut app, 110, 20);
+        assert!(screen.contains("delete 2 items? press d again"), "{screen}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_paste_prompt_lists_both_buffers() {
+        let dir = scratch_dir("paste-draw");
+        let mut app = App::new(&dir, &crate::config::Config::default()).unwrap();
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('v'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let copy = |app: &mut App| {
+            app.on_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        };
+        copy(&mut app);
+        copy(&mut app);
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('p'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let screen = render(&mut app, 110, 20);
+        assert!(screen.contains("paste: d deleted (0)"), "{screen}");
+        assert!(screen.contains("c copied (1)"), "{screen}");
         let _ = stdfs::remove_dir_all(&dir);
     }
 

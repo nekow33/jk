@@ -1,6 +1,6 @@
 //! Application state and key handling.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,9 +9,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
 use crate::fs::{self, Entry, Preview};
+use crate::ops;
 
 /// How long the first quit key press stays armed for the confirming press.
 pub const QUIT_WINDOW: Duration = Duration::from_secs(3);
+
+/// How long a delete/copy confirmation stays armed.
+pub const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
 /// What the program should do after a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +132,48 @@ impl CachedPreview {
     }
 }
 
+/// Which file operation is waiting for its confirming key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// `d`: move the selected entries into the delete buffer.
+    Delete,
+    /// `c`: remember the selected entries for a later paste.
+    Copy,
+}
+
+/// How `j` / `k` behave while entries are being selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectStyle {
+    /// Every row between the anchor and the cursor is selected.
+    Range,
+    /// `j` / `k` only move; `v` toggles the row under the cursor.
+    Single,
+}
+
+/// The multi-entry selection started with `v`.
+#[derive(Debug, Clone)]
+pub struct Selection {
+    /// Row the selection started on.
+    pub anchor: usize,
+    /// How moving behaves.
+    pub style: SelectStyle,
+    /// Selected rows, as indexes into the listing.
+    pub rows: BTreeSet<usize>,
+    /// Operation waiting for its second key press.
+    pub confirm: Option<(Operation, Instant)>,
+}
+
+impl Selection {
+    fn new(anchor: usize) -> Self {
+        Self {
+            anchor,
+            style: SelectStyle::Range,
+            rows: BTreeSet::new(),
+            confirm: None,
+        }
+    }
+}
+
 /// The whole browsing state: where we are, what is selected, what is previewed.
 pub struct App {
     /// Current directory (always canonical).
@@ -172,6 +218,20 @@ pub struct App {
     pub prompt: Option<Prompt>,
     /// Substring search opened with `/`, if any.
     pub search: Option<Search>,
+    /// Multi-entry selection opened with `v`, if any.
+    pub selection: Option<Selection>,
+    /// Entries deleted in this session, parked in the trash for `pd`.
+    delete_buffer: Vec<PathBuf>,
+    /// Paths remembered by `c`, waiting for `pc`.
+    copy_buffer: Vec<PathBuf>,
+    /// Root of the trash directory, created on the first delete.
+    pub(crate) trash_root: Option<PathBuf>,
+    /// Batch number for the next delete inside the trash.
+    trash_batch: u32,
+    /// How long a delete/copy confirmation stays armed.
+    pub confirm_window: Duration,
+    /// Set by `p` until `d`, `c` or any other key.
+    pub paste_prompt: bool,
     /// Recently built previews, most recent first.
     preview_cache: Vec<CachedPreview>,
     /// Last selected name per directory, so `h` / `l` remember the cursor.
@@ -222,6 +282,13 @@ impl App {
             picker: None,
             prompt: None,
             search: None,
+            selection: None,
+            delete_buffer: Vec::new(),
+            copy_buffer: Vec::new(),
+            trash_root: None,
+            trash_batch: 0,
+            confirm_window: CONFIRM_WINDOW,
+            paste_prompt: false,
             preview_cache: Vec::new(),
             history: HashMap::new(),
             pending_quit: None,
@@ -278,6 +345,17 @@ impl App {
             return self.on_picker_key(key);
         }
 
+        if self.paste_prompt {
+            self.on_paste_key(key);
+            return None;
+        }
+
+        // While entries are selected every key belongs to the selection.
+        if self.selection.is_some() {
+            self.on_selection_key(key);
+            return None;
+        }
+
         // Quitting takes two presses of the same key inside `quit_window`.
         if let Some(label) = quit_label(&key) {
             let confirmed = self.pending_quit.as_ref().is_some_and(|pending| {
@@ -328,6 +406,8 @@ impl App {
                     return Some(Exit::Fzf);
                 }
             }
+            KeyCode::Char('v') => self.enter_selection(),
+            KeyCode::Char('p') => self.open_paste(),
             KeyCode::Char(':') => self.open_prompt(),
             KeyCode::Char('O') => self.bookmark_current(),
             KeyCode::Char('o') => self.open_picker(),
@@ -350,6 +430,269 @@ impl App {
             self.status = None;
         }
         expired
+    }
+
+    /// Drops a delete/copy confirmation that was not answered in time.
+    ///
+    /// Returns true when something was cleared, so the caller knows to redraw.
+    pub fn expire_selection_confirm(&mut self) -> bool {
+        let expired = self.selection.as_ref().is_some_and(|selection| {
+            selection
+                .confirm
+                .is_some_and(|(_, at)| at.elapsed() > self.confirm_window)
+        });
+        if expired
+            && let Some(selection) = self.selection.as_mut()
+        {
+            selection.confirm = None;
+        }
+        expired
+    }
+
+    /// `v`: start selecting entries, beginning with the highlighted one.
+    fn enter_selection(&mut self) {
+        let Some(index) = self.selected_index() else {
+            self.status = Some("nothing to select".to_string());
+            return;
+        };
+        let mut selection = Selection::new(index);
+        selection.rows.insert(index);
+        self.selection = Some(selection);
+        self.pending_quit = None;
+        self.status = None;
+    }
+
+    /// Leaves selection mode without doing anything.
+    fn exit_selection(&mut self) {
+        self.selection = None;
+        self.status = None;
+    }
+
+    /// Keys handled while entries are selected.
+    fn on_selection_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // A pending confirmation answers only to its own key; anything else
+        // cancels it and stays in selection mode, so a stray key cannot delete.
+        if let Some((operation, at)) = self.selection.as_ref().and_then(|selection| selection.confirm)
+        {
+            let pressed = match key.code {
+                KeyCode::Char('d') if !ctrl => Some(Operation::Delete),
+                KeyCode::Char('c') if !ctrl => Some(Operation::Copy),
+                _ => None,
+            };
+            match pressed {
+                Some(pressed)
+                    if pressed == operation && at.elapsed() <= self.confirm_window =>
+                {
+                    self.confirm_operation(operation);
+                }
+                Some(pressed) => self.arm_operation(pressed),
+                None => {
+                    if let Some(selection) = self.selection.as_mut() {
+                        selection.confirm = None;
+                    }
+                }
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('j') => self.select_move(1),
+            KeyCode::Char('k') => self.select_move(-1),
+            KeyCode::Char('v') => self.toggle_select_style(),
+            // `V` undoes the switch to single-row mode, starting a new range
+            // from wherever the cursor is now.
+            KeyCode::Char('V') => self.return_to_range(),
+            KeyCode::Char('d') if !ctrl => self.arm_operation(Operation::Delete),
+            KeyCode::Char('c') if !ctrl => self.arm_operation(Operation::Copy),
+            // Everything else leaves selection mode without its normal effect.
+            _ => self.exit_selection(),
+        }
+    }
+
+    /// `j` / `k` inside selection mode.
+    fn select_move(&mut self, delta: isize) {
+        self.move_by(delta);
+        let cursor = self.cursor;
+        if let Some(selection) = self.selection.as_mut()
+            && selection.style == SelectStyle::Range
+        {
+            let (low, high) = if selection.anchor <= cursor {
+                (selection.anchor, cursor)
+            } else {
+                (cursor, selection.anchor)
+            };
+            selection.rows = (low..=high).collect();
+        }
+    }
+
+    /// `v` inside selection mode: range mode becomes single-row mode, and in
+    /// single-row mode the row under the cursor is toggled.
+    fn toggle_select_style(&mut self) {
+        let cursor = self.cursor;
+        if let Some(selection) = self.selection.as_mut() {
+            match selection.style {
+                SelectStyle::Range => selection.style = SelectStyle::Single,
+                SelectStyle::Single => {
+                    if !selection.rows.remove(&cursor) {
+                        selection.rows.insert(cursor);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `V` inside selection mode: leave single-row mode again.
+    ///
+    /// The current selection is kept as it is; the anchor moves to the cursor,
+    /// so the next `j` / `k` starts a fresh range from here.
+    fn return_to_range(&mut self) {
+        let cursor = self.cursor;
+        if let Some(selection) = self.selection.as_mut()
+            && selection.style == SelectStyle::Single
+        {
+            selection.style = SelectStyle::Range;
+            selection.anchor = cursor;
+        }
+    }
+
+    /// `d` / `c`: ask for a second press before touching anything.
+    fn arm_operation(&mut self, operation: Operation) {
+        let Some(selection) = self.selection.as_mut() else {
+            return;
+        };
+        if selection.rows.is_empty() {
+            self.status = Some("nothing selected".to_string());
+            return;
+        }
+        selection.confirm = Some((operation, Instant::now()));
+        self.status = None;
+    }
+
+    /// Runs the confirmed operation on the selected entries.
+    fn confirm_operation(&mut self, operation: Operation) {
+        let Some(selection) = self.selection.take() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = selection
+            .rows
+            .iter()
+            .filter_map(|index| self.entries.get(*index).map(|entry| entry.path.clone()))
+            .collect();
+        match operation {
+            Operation::Delete => self.delete_paths(paths),
+            Operation::Copy => self.copy_paths(paths),
+        }
+    }
+
+    /// Moves `paths` into the trash and makes them the delete buffer.
+    fn delete_paths(&mut self, paths: Vec<PathBuf>) {
+        let trash = match self.ensure_trash() {
+            Ok(trash) => trash,
+            Err(err) => {
+                self.status = Some(format!("cannot create the trash directory: {err}"));
+                return;
+            }
+        };
+        let batch = self.trash_batch;
+        let (moved, errors) = ops::move_to_trash(&paths, &trash, batch);
+        self.trash_batch += 1;
+        self.delete_buffer = moved;
+        let deleted = self.delete_buffer.len();
+        self.reload_keeping_cursor();
+        self.status = Some(summary("deleted", deleted, errors, Some("p to paste them back")));
+    }
+
+    /// Remembers `paths` for `pc`.
+    fn copy_paths(&mut self, paths: Vec<PathBuf>) {
+        let count = paths.len();
+        self.copy_buffer = paths;
+        self.status = Some(summary("copied", count, Vec::new(), Some("p to paste")));
+    }
+
+    /// `p`: ask which buffer to paste from.
+    fn open_paste(&mut self) {
+        if self.delete_buffer.is_empty() && self.copy_buffer.is_empty() {
+            self.status = Some("nothing to paste".to_string());
+            return;
+        }
+        self.paste_prompt = true;
+        self.status = Some(format!(
+            "paste: d deleted ({}) · c copied ({}) · any other key cancels",
+            self.delete_buffer.len(),
+            self.copy_buffer.len()
+        ));
+    }
+
+    /// Keys handled while the paste prompt is open.
+    fn on_paste_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            // An empty buffer simply does nothing, leaving the prompt open.
+            KeyCode::Char('d') if !ctrl => self.paste_deleted(),
+            KeyCode::Char('c') if !ctrl => self.paste_copied(),
+            _ => {
+                self.paste_prompt = false;
+                self.status = None;
+            }
+        }
+    }
+
+    /// `pd`: move what was deleted back into the current directory.
+    fn paste_deleted(&mut self) {
+        if self.delete_buffer.is_empty() {
+            return;
+        }
+        self.paste_prompt = false;
+        let sources = std::mem::take(&mut self.delete_buffer);
+        let (restored, errors) = ops::restore_into(&sources, &self.cwd);
+        self.reload_keeping_cursor();
+        self.status = Some(summary("pasted", restored, errors, None));
+    }
+
+    /// `pc`: copy what was remembered into the current directory.
+    fn paste_copied(&mut self) {
+        if self.copy_buffer.is_empty() {
+            return;
+        }
+        self.paste_prompt = false;
+        let sources = self.copy_buffer.clone();
+        let (copied, errors) = ops::copy_into(&sources, &self.cwd);
+        self.reload_keeping_cursor();
+        self.status = Some(summary("pasted", copied, errors, None));
+    }
+
+    /// Reloads the listing, keeping the cursor as close as possible.
+    fn reload_keeping_cursor(&mut self) {
+        let cursor = self.cursor;
+        self.reload();
+        self.cursor = cursor.min(self.entries.len().saturating_sub(1));
+        self.settle();
+    }
+
+    /// The trash directory, created the first time something is deleted.
+    fn ensure_trash(&mut self) -> io::Result<PathBuf> {
+        if let Some(root) = &self.trash_root {
+            return Ok(root.clone());
+        }
+        let directory = ops::new_trash_dir()?;
+        self.trash_root = Some(directory.clone());
+        Ok(directory)
+    }
+
+    /// Drops both buffers; deleting it for good.
+    ///
+    /// Called when jk exits and before the process is replaced by an editor or
+    /// an opener, so the deleted entries are gone either way.
+    pub fn shutdown(&mut self) {
+        if let Some(directory) = self.trash_root.take() {
+            let _ = ops::remove_tree(&directory);
+        }
+        self.delete_buffer.clear();
+        self.copy_buffer.clear();
+        self.paste_prompt = false;
+        self.selection = None;
     }
 
     /// Keys handled while the bookmark list is open.
@@ -760,11 +1103,14 @@ impl App {
         }
     }
 
-    /// Applies the entry chosen in fzf: a directory is entered right here, a
+    /// Applies the entry chosen in fzf: a directory is entered right here and a
     /// file is opened exactly as Enter would open it.
     ///
     /// The pick is a path relative to the current directory, so choices from
-    /// the recursive listing work just like the entries of this one.
+    /// the recursive listing work just like the entries of this one. A file that
+    /// no editor can open (binary, no `[openers]` match) is not handed back to
+    /// the shell: the browser jumps to the directory holding it and puts the
+    /// cursor on it instead.
     pub fn pick_from_fzf(&mut self, relative: &str) -> Option<Exit> {
         let path = self.cwd.join(relative);
         if path.is_dir() {
@@ -777,7 +1123,40 @@ impl App {
             self.status = Some(format!("no longer here: {relative}"));
             return None;
         }
-        self.activate_entry(fs::entry_from_path(&path))
+
+        let mut entry = fs::entry_from_path(&path);
+        if !entry.sniffed {
+            entry.kind = fs::classify(&entry.path);
+            entry.sniffed = true;
+        }
+        let openable = entry.kind == fs::Kind::Text || self.opener_for(&entry.path).is_some();
+        if openable {
+            return self.activate_entry(entry);
+        }
+        self.reveal(&entry);
+        None
+    }
+
+    /// Shows the directory that holds `entry` and selects it there.
+    fn reveal(&mut self, entry: &Entry) {
+        let Some(parent) = entry.path.parent() else {
+            self.status = Some("no directory to show".to_string());
+            return;
+        };
+        self.cwd = canonical(parent);
+        self.reload();
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|candidate| candidate.name == entry.name)
+        {
+            self.cursor = index;
+        }
+        self.settle();
+        self.status = Some(format!(
+            "{}: not a text file, showing its directory",
+            fs::sanitize_line(&entry.name)
+        ));
     }
 
     /// Program configured for this file's extension, if any.
@@ -1007,6 +1386,24 @@ fn classify_entry(entries: &mut [Entry], index: usize) {
     }
     entry.kind = fs::classify(&entry.path);
     entry.sniffed = true;
+}
+
+/// A one-line report of a file operation.
+fn summary(verb: &str, count: usize, errors: Vec<String>, hint: Option<&str>) -> String {
+    let mut message = if count == 1 {
+        format!("{verb} 1 item")
+    } else {
+        format!("{verb} {count} items")
+    };
+    if let Some(hint) = hint
+        && count > 0
+    {
+        message.push_str(&format!(" ({hint})"));
+    }
+    if !errors.is_empty() {
+        message.push_str(&format!(" · {} failed: {}", errors.len(), errors[0]));
+    }
+    message
 }
 
 /// Canonicalizes when possible, falling back to the path as given.
@@ -1891,13 +2288,61 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_from_fzf_hands_over_other_files() {
+    fn a_non_text_choice_reveals_its_directory_instead_of_leaving() {
         let dir = scratch_dir("fuzzy-binary");
         stdfs::write(dir.join("blob.bin"), b"\x00\x01").unwrap();
         let mut app = App::new(&dir, &Config::default()).unwrap();
+        assert_eq!(
+            app.pick_from_fzf("blob.bin"),
+            None,
+            "a binary file is not handed to the shell"
+        );
+        assert_eq!(app.cwd, canonical(&dir), "jk stays in the same directory");
+        assert_eq!(
+            app.selected().map(|entry| entry.name.as_str()),
+            Some("blob.bin"),
+            "the cursor lands on the file"
+        );
+        assert!(
+            app.status.as_deref().unwrap_or("").contains("not a text file"),
+            "{:?}",
+            app.status
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nested_non_text_choice_shows_the_directory_that_holds_it() {
+        let dir = scratch_dir("fuzzy-nested-binary");
+        stdfs::create_dir_all(dir.join("alpha")).unwrap();
+        stdfs::write(dir.join("alpha").join("deep.bin"), b"\x00\x01").unwrap();
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        assert_eq!(app.pick_from_fzf("alpha/deep.bin"), None);
+        assert_eq!(app.cwd, canonical(&dir.join("alpha")));
+        assert_eq!(
+            app.selected().map(|entry| entry.name.as_str()),
+            Some("deep.bin")
+        );
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_opener_choice_is_still_launched() {
+        let dir = scratch_dir("fuzzy-opener");
+        stdfs::write(dir.join("blob.bin"), b"\x00\x01").unwrap();
+        let config = Config {
+            openers: [("bin".to_string(), "/usr/bin/less".to_string())]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let mut app = App::new(&dir, &config).unwrap();
         match app.pick_from_fzf("blob.bin") {
-            Some(Exit::Path(path)) => assert!(path.ends_with("blob.bin")),
-            other => panic!("expected a path, got {other:?}"),
+            Some(Exit::Launch { path, program }) => {
+                assert!(path.ends_with("blob.bin"), "{path:?}");
+                assert_eq!(program, "/usr/bin/less");
+            }
+            other => panic!("expected a launch, got {other:?}"),
         }
         let _ = stdfs::remove_dir_all(&dir);
     }
@@ -1938,6 +2383,342 @@ mod tests {
         }
         // The browser stays in the same directory; only the file was opened.
         assert_eq!(app.cwd, canonical(&dir));
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    fn selected_rows(app: &App) -> Vec<usize> {
+        app.selection
+            .as_ref()
+            .map(|selection| selection.rows.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn trash_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jk-trash-{tag}-{}", std::process::id()));
+        let _ = stdfs::remove_dir_all(&dir);
+        stdfs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn v_starts_a_selection_on_the_current_row() {
+        let dir = scratch_dir("select-start");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v')));
+        let selection = app.selection.as_ref().expect("selection mode");
+        assert_eq!(selection.style, SelectStyle::Range);
+        assert_eq!(selected_rows(&app), vec![0]);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn j_and_k_grow_and_shrink_the_range() {
+        let dir = scratch_dir("select-range");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(selected_rows(&app), vec![0, 1]);
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(selected_rows(&app), vec![0, 1, 2]);
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(selected_rows(&app), vec![0, 1], "k shrinks the range again");
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(selected_rows(&app), vec![0]);
+
+        // Starting further down, k grows the range upwards.
+        app.on_key(key(KeyCode::Esc));
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(selected_rows(&app), vec![1, 2]);
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(selected_rows(&app), vec![0, 1, 2]);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_v_switches_to_single_row_mode() {
+        let dir = scratch_dir("select-single");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(
+            app.selection.as_ref().unwrap().style,
+            SelectStyle::Single,
+            "the second v only changes the style"
+        );
+        assert_eq!(selected_rows(&app), vec![0, 1]);
+
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(selected_rows(&app), vec![0, 1], "j only moves now");
+        assert_eq!(app.cursor, 2);
+
+        app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(selected_rows(&app), vec![0, 1, 2], "v toggles the row in");
+        app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(selected_rows(&app), vec![0, 1], "and out again");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capital_v_returns_to_range_mode_from_the_cursor() {
+        let dir = scratch_dir("select-capital-v");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v'))); // range {0}, anchor 0
+        app.on_key(key(KeyCode::Char('j'))); // {0,1}
+        app.on_key(key(KeyCode::Char('v'))); // single mode, still {0,1}
+        app.on_key(key(KeyCode::Char('j'))); // cursor 2, still {0,1}
+        app.on_key(key(KeyCode::Char('v'))); // toggle row 2 in
+        assert_eq!(selected_rows(&app), vec![0, 1, 2]);
+
+        app.on_key(key(KeyCode::Char('V')));
+        let selection = app.selection.as_ref().expect("still selecting");
+        assert_eq!(selection.style, SelectStyle::Range);
+        assert_eq!(selection.anchor, 2, "the range starts at the cursor");
+        assert_eq!(
+            selected_rows(&app),
+            vec![0, 1, 2],
+            "nothing is dropped just by switching back"
+        );
+
+        // The next move replaces the selection with the new range.
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.cursor, 1);
+        assert_eq!(selected_rows(&app), vec![1, 2]);
+
+        // In range mode `V` does nothing at all.
+        app.on_key(key(KeyCode::Char('V')));
+        assert!(app.selection.is_some(), "V does not leave selection mode");
+        assert_eq!(selected_rows(&app), vec![1, 2]);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_other_key_leaves_selection_mode() {
+        let dir = scratch_dir("select-exit");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Char('l')));
+        assert!(app.selection.is_none());
+        assert_eq!(app.cwd, canonical(&dir), "l did not enter the directory");
+        assert_eq!(app.cursor, 1, "the cursor stayed where it was");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p_inside_selection_mode_only_leaves_selection_mode() {
+        let dir = scratch_dir("select-p");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('p')));
+        assert!(app.selection.is_none());
+        assert!(!app.paste_prompt);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_asks_for_a_second_press_and_survives_until_the_paste() {
+        let dir = scratch_dir("select-delete");
+        let trash = trash_dir("select-delete");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.trash_root = Some(trash.clone());
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(dir.join("note.txt").exists(), "one d only arms the confirmation");
+        assert!(app.selection.as_ref().unwrap().confirm.is_some());
+
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(!dir.join("note.txt").exists(), "the entry is gone");
+        assert!(app.selection.is_none(), "selection mode ends after the delete");
+        assert_eq!(app.delete_buffer.len(), 1);
+        assert!(
+            app.status.as_deref().unwrap_or("").contains("deleted 1 item"),
+            "{:?}",
+            app.status
+        );
+
+        app.on_key(key(KeyCode::Char('p')));
+        assert!(app.paste_prompt);
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(dir.join("note.txt").exists(), "paste puts it back");
+        assert!(app.status.as_deref().unwrap_or("").contains("pasted 1 item"));
+        assert!(app.delete_buffer.is_empty(), "the buffer is spent");
+        let _ = stdfs::remove_dir_all(&dir);
+        let _ = stdfs::remove_dir_all(&trash);
+    }
+
+    #[test]
+    fn a_new_delete_replaces_the_buffer_without_touching_the_old_one() {
+        let dir = scratch_dir("select-replace");
+        let trash = trash_dir("select-replace");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.trash_root = Some(trash.clone());
+
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(!dir.join("note.txt").exists());
+
+        // Delete a second entry without pasting the first.
+        app.goto(1); // beta
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(!dir.join("beta").exists());
+        assert_eq!(app.delete_buffer.len(), 1, "only the newest delete remains");
+
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(dir.join("beta").exists(), "the newest delete comes back");
+        assert!(!dir.join("note.txt").exists(), "the older one stays deleted");
+        let _ = stdfs::remove_dir_all(&dir);
+        let _ = stdfs::remove_dir_all(&trash);
+    }
+
+    #[test]
+    fn copying_keeps_the_paths_and_can_be_pasted_again() {
+        let dir = scratch_dir("select-copy");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(app.copy_buffer.is_empty(), "one c only arms the confirmation");
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.copy_buffer, vec![dir.join("note.txt")]);
+        assert!(app.selection.is_none());
+
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(dir.join("note.txt.1").exists(), "collisions get a .1 suffix");
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(dir.join("note.txt.2").exists());
+        assert_eq!(app.copy_buffer.len(), 1, "the buffer survives a paste");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_copy_replaces_the_buffer() {
+        let dir = scratch_dir("select-copy-replace");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2); // note.txt
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.goto(0); // alpha
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.copy_buffer, vec![dir.join("alpha")]);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasting_with_empty_buffers_says_there_is_nothing() {
+        let dir = scratch_dir("select-nothing");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('p')));
+        assert!(!app.paste_prompt);
+        assert_eq!(app.status.as_deref(), Some("nothing to paste"));
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_paste_prompt_can_be_left_with_another_key() {
+        let dir = scratch_dir("select-prompt");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('p')));
+        assert!(app.paste_prompt);
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(!app.paste_prompt, "any other key cancels the prompt");
+        assert!(!dir.join("note.txt.1").exists());
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_paste_prompt_ignores_an_empty_buffer() {
+        let dir = scratch_dir("select-prompt-empty");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_key(key(KeyCode::Char('c')));
+
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(app.paste_prompt, "an empty buffer does not close the prompt");
+        assert!(!dir.join("note.txt.1").exists());
+
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(!app.paste_prompt);
+        assert!(dir.join("note.txt.1").exists(), "c still pastes the copy");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_confirmation_expires_and_is_not_reused() {
+        let dir = scratch_dir("select-expire");
+        let trash = trash_dir("select-expire");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.trash_root = Some(trash.clone());
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('d')));
+        app.confirm_window = Duration::from_millis(10);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(app.expire_selection_confirm(), "the confirmation expired");
+        assert!(dir.join("note.txt").exists());
+
+        // The next d arms again instead of deleting at once.
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(dir.join("note.txt").exists());
+        assert!(app.selection.as_ref().unwrap().confirm.is_some());
+        let _ = stdfs::remove_dir_all(&dir);
+        let _ = stdfs::remove_dir_all(&trash);
+    }
+
+    #[test]
+    fn shutdown_removes_the_trash() {
+        let dir = scratch_dir("select-shutdown");
+        let trash = trash_dir("select-shutdown");
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.trash_root = Some(trash.join("session"));
+        app.goto(2);
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(app.trash_root.as_ref().is_some_and(|root| root.exists()));
+
+        app.shutdown();
+        assert!(
+            app.trash_root.is_none(),
+            "the trash is removed when jk exits"
+        );
+        assert!(!dir.join("note.txt").exists());
+        let _ = stdfs::remove_dir_all(&dir);
+        let _ = stdfs::remove_dir_all(&trash);
+    }
+
+    #[test]
+    fn an_empty_directory_has_nothing_to_select() {
+        let dir = std::env::temp_dir().join(format!(
+            "jk-app-select-empty-{}",
+            std::process::id()
+        ));
+        let _ = stdfs::remove_dir_all(&dir);
+        stdfs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(&dir, &Config::default()).unwrap();
+        app.on_key(key(KeyCode::Char('v')));
+        assert!(app.selection.is_none());
+        assert_eq!(app.status.as_deref(), Some("nothing to select"));
         let _ = stdfs::remove_dir_all(&dir);
     }
 }
